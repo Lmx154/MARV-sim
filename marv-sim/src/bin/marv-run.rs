@@ -1278,7 +1278,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 }
                 flight.set_last_radio_heartbeat_us((!flag(&NO_HEARTBEAT)).then_some(sensors.imu1.t_us));
                 TRUTH_YAW.store(yaw_of(pinned.attitude).to_bits(), std::sync::atomic::Ordering::Relaxed);
-                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), pinned.t_us) });
+                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), pinned.t_us), pack_v: None });
                 if flag(&X_INF) {
                     flight.sim_clear_track_error();
                 }
@@ -1468,7 +1468,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.set_command(StationCommand { command, link: if c.2 { CLink::Radio } else { CLink::Usb } });
                 cmd_now = Some(name);
             }
-            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us) });
+            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us), pack_v: None });
             if let Some(name) = cmd_now {
                 use fw_flight::hands_off::CommandResult;
                 let r = match flight.take_command_result() {
