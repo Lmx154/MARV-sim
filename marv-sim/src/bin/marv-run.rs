@@ -26,13 +26,39 @@ use marv_sim::scenario::{Air, Cell, Ground, MagFaultKind, Map, Point, RcRow, Rot
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo};
 use marv_sim::verdict::{Check, Sample, Trace, judge};
-use marv_sim::{Backend, NativeBackend, Plant, Reaction, Start, Truth};
+use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
 use std::cell::{Cell as StdCell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
+
+/// The firmware checkout this sim was built against (MARV-V2-firmware, mission-switch line) has no `sim-fault` feature and none
+/// of the simulator test hooks below. Inherent methods win over these trait methods, so a firmware that has the hooks is used
+/// as before; without them the hands-off trace columns read neutral values (`yaw_inject`/`yaw_hold`, `--x-inf`, the anchor,
+/// track-fault, hover and touchdown columns of the `hands_off` line are NOT measured) and the verdicts are unaffected.
+trait SimHooks {
+    fn sim_anchor(&self) -> Option<([f32; 2], f32)> {
+        None
+    }
+    fn sim_clear_track_error(&mut self) {}
+    fn sim_track_fault(&self) -> bool {
+        false
+    }
+    fn sim_hover(&self) -> (f32, f32, bool, Option<f32>) {
+        (1.0, 1.0, false, None)
+    }
+    fn sim_td(&self) -> (u64, u64, bool) {
+        (0, 0, false)
+    }
+}
+impl<E: Estimator, C: Controller, A: Allocator> SimHooks for Flight<E, C, A> {}
+
+trait SimYaw {
+    fn sim_rotate_yaw(&mut self, _rad: f32) {}
+}
+impl<const RV: usize> SimYaw for SteerMix<'_, RV> {}
 
 const TICK_US: u64 = 125;
 /// The ESC exchange: every 8 ticks, 1 kHz.
@@ -45,6 +71,8 @@ const MOTOR_POLES: i32 = 14;
 /// `--no-heartbeat`, `--x-inf` (hands-off campaign).
 static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--linear-motor`: the old level-to-speed line with a constant pack voltage, instead of the top-end curve and the sagging pack.
+static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The truth yaw (rad, f64 bits) of the plant at the flight step about to run, for the `yaw_hold` hook in `Mix3`.
 /// `--pilot-speed <m/s>`: PILOT_SPEED_XY through Flight::set_pilot_speed_xy before arming (hands-off campaign H13 item 5).
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -90,7 +118,9 @@ and --noaid-sigma <m> (replaces
 Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma).
 Every run gives the radio HEARTBEAT time fresh at every flight step (the step's own time) unless --no-heartbeat (a scenario's
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
-every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.";
+every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
+The plant is the top-end motor curve with a sagging pack (the scenario's battery volts are the pack's rest voltage) unless
+--linear-motor: the old level-to-speed line, no voltage dependence, the monitor sees the scenario's volts unsagged.";
 
 /// `--noaid-sigma`: replaces `Tuning::nav_noaid_sigma_m` (the armed no-aid position hold's sigma) for every estimator.
 static NOAID_SIGMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -226,6 +256,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
         let switch = match flag.as_str() {
             "--no-heartbeat" => Some(&NO_HEARTBEAT),
             "--x-inf" => Some(&X_INF),
+            "--linear-motor" => Some(&LINEAR_MOTOR),
             _ => None,
         };
         if let Some(sw) = switch {
@@ -1363,6 +1394,8 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             let _ = at;
             world.plant.set_thrust_scale(line, scale * gain);
         }
+        // The scenario's battery volts are the pack's rest voltage; the plant sags it by the rotors' current.
+        world.plant.set_rest_voltage(Some(volts_at(now)));
         let mut wrench = world.plant.step(levels, world.backend.truth(), wind, TICK_US);
         if let Some((_, _, [fn_, fe])) = scenario.push.filter(|p| now >= p.0 && now < p.1) {
             let rot = marv_sim::math::rot_matrix(world.backend.truth().attitude);
@@ -1446,7 +1479,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if truth.t_us >= bnext {
                 bnext = truth.t_us + 100_000;
                 let t_ms = (truth.t_us + off) / 1000;
-                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { volts: volts_at(truth.t_us) as f32, t_ms }));
+                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { volts: world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
                 let cell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
                 if cell != bcell || MSN.with(|m| m.borrow().batt.is_empty()) {
                     MSN.with(|m| m.borrow_mut().batt.push((truth.t_us, cell)));
@@ -2130,6 +2163,9 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
     };
     let plant_card = plant_card(card, point, &map, &air);
     let mut plant = Plant::new(&plant_card, env)?;
+    if !flag(&LINEAR_MOTOR) {
+        plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    }
     if scenario.rotors == Rotors::Hover {
         plant.set_rotor_speeds([hover_speed(&plant_card, env)?; 4]);
     }

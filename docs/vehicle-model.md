@@ -53,6 +53,30 @@ git-ignored), and each record in it replaces the same record of `--env`. A recor
 
 No friction, spring or pivot. `[initial] contact = "ground"` starts a scenario held on the ground.
 
+## Motor top end and pack (M2, perf-learn design)
+
+`marv-run` uses the top-end motor curve and a sagging pack unless `--linear-motor` (the old linear level-to-speed line, constant
+volts: the battery monitor sees the scenario's `battery.volts` as before). `Plant::new` still starts with the linear model;
+`Plant::set_motor_model(MotorModel::TopEnd(..))` turns the new one on and puts a full pack under it.
+
+**Curve** (`plant.rs`, `TopEnd::default()`): w(L, V) = f(L) (V / 15.4 V)^0.826. `f` is the card line up to level 615; above, with
+d = L - 615: `w_knee + 0.9927 d - 1.209e-4 d^2` (rad/s), `w_knee` = the card line at 615 = 835.5. The card line was measured at
+15.2-15.6 V, so 15.4 V is the reference. The exponent and the two curve numbers are a least-squares fit to about 4.1 M steady
+rows (command steady within 20 levels over +-30 ms, eRPM within 0.5-1.5 x the card line, armed) of logs 314, 344, 349, 316, 281
+and 286 (MOT.C, ESC eRPM / 7 * 2 pi / 60, BAT volts), pinned by the vendor point 2126 rad/s at level 2000 and 16.8 V. Fit rms 2.3 %
+over levels 400-950 (a free piecewise-linear curve: 1.9 %). Above level ~950 nothing is logged: the curve there is the vendor point
+and a smooth slope (0.99 rad/s per level at the knee, 0.92 at 908, 0.66 at 2000); UNKNOWN whether the vendor figure is loaded.
+
+**Pack** (`pack.rs`): open-circuit volts by state of charge (per cell 4.15 V at full, 3.84 at 0.6, 3.78 at 0.4, 3.744 at 0.3,
+3.684 at 0.2, 3.6 at 0.1, 3.3 at 0), 4 cells (full pack rests at 16.6 V as logged), effective capacity 2.294 A.h (the logged
+current integrates to 1.2-1.7 A.h per flight, rest voltage 14.8-15.0 V at the end), ohmic R0 = 22.5 mOhm, one slow pair
+R1 = 16.9 mOhm with tau = 46 s (total DC 39 mOhm; the instantaneous BAT steps give 14-20 mOhm). Fitted to the BAT volts and amps
+of logs 314, 316, 344, 349 and 281 (rms 0.04-0.05 V). Current = (38 W + 9.57e-8 W/(rad/s)^3 * sum w^3) / V, a fit of V*I against
+the ESC speeds (rms 1.3 A of 14 A mean). The current of one tick sets the next tick's volts. The scenario's `battery.volts` is the
+pack's **rest** voltage (default 16.0 V); the plant and the battery monitor see it minus the sag.
+
+Fit scripts and fixtures: `tools/fit/`, `marv-sim/tests/data/`; validation: `marv-sim/tests/realism.rs`.
+
 ## Code
 
 `marv-card/src/schema.rs` (loader, checks), `marv-card/build.rs` (constants), `marv-sim/src/plant.rs`, `backend.rs`.

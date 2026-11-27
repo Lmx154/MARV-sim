@@ -2,6 +2,7 @@
 
 use crate::backend::Truth;
 use crate::math::{Vec3, cross, mat_t_vec, rot_matrix};
+use crate::pack::{Pack, PackParams};
 use marv_card::{Card, Env, Record, Spin};
 
 /// Force and torque on the body, body frame FRD, at the centre of mass. N and N.m.
@@ -9,6 +10,35 @@ use marv_card::{Card, Env, Record, Spin};
 pub struct Wrench {
     pub force_n: [f64; 3],
     pub torque_nm: [f64; 3],
+}
+
+/// How a DShot level becomes a rotor speed command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MotorModel {
+    /// The card's line from (level_min, speed_at_level_min) to (level_max, max_rotor_speed); no voltage dependence.
+    Linear,
+    /// The card's line up to the knee, a flattening curve above it, both scaled by (pack volts / ref volts)^exponent.
+    TopEnd(TopEnd),
+}
+
+/// The top-end curve (fitted to logs 314, 316, 344, 349 with the vendor point 2126 rad/s at 16.8 V and level 2000;
+/// `tools/fit/fit_curve.py`, `docs/vehicle-model.md`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopEnd {
+    /// Level where the card line ends and the curve starts.
+    pub knee_level: f64,
+    /// Slope at the knee, rad/s per level, and the quadratic fall of the slope: w = w_knee + slope d - curvature d^2.
+    pub slope: f64,
+    pub curvature: f64,
+    /// Pack volts the card line was measured at, and the exponent of the speed on pack volts.
+    pub ref_volts: f64,
+    pub volt_exponent: f64,
+}
+
+impl Default for TopEnd {
+    fn default() -> Self {
+        TopEnd { knee_level: 615.0, slope: 0.9927, curvature: 1.209e-4, ref_volts: 15.4, volt_exponent: 0.826 }
+    }
 }
 
 /// The numbers are copied out of the card and the environment once; rotor arrays are by DShot line.
@@ -31,6 +61,10 @@ pub struct Plant {
     rotor_speed: [f64; 4],
     /// Thrust scale by DShot line (1.0 = the card; hands-off campaign `motor_thrust`).
     thrust_scale: [f64; 4],
+    model: MotorModel,
+    /// The pack under the rotors; None leaves the voltage at the model's reference (the Linear model never reads it).
+    pack: Option<Pack>,
+    rest_override: Option<f64>,
 }
 
 /// The value of a record, or an error naming the key when the card says "ask".
@@ -79,18 +113,54 @@ impl Plant {
             spin_sign,
             rotor_speed: [0.0; 4],
             thrust_scale: [1.0; 4],
+            model: MotorModel::Linear,
+            pack: None,
+            rest_override: None,
         })
+    }
+
+    /// Chooses the level-to-speed model. `TopEnd` also puts a full pack under the rotors (use `set_pack` to replace it).
+    pub fn set_motor_model(&mut self, model: MotorModel) {
+        self.model = model;
+        if matches!(model, MotorModel::TopEnd(_)) && self.pack.is_none() {
+            self.pack = Some(Pack::new(PackParams::default(), 1.0));
+        }
+    }
+
+    pub fn set_pack(&mut self, pack: Pack) {
+        self.pack = Some(pack);
+    }
+
+    /// A scripted rest (open-circuit) voltage for the pack, from now on; None goes back to the state-of-charge curve.
+    pub fn set_rest_voltage(&mut self, volts: Option<f64>) {
+        self.rest_override = volts;
+    }
+
+    /// Terminal volts of the pack under load, None without a pack.
+    pub fn pack_volts(&self) -> Option<f64> {
+        self.pack.as_ref().map(Pack::volts)
+    }
+
+    pub fn pack_current_a(&self) -> Option<f64> {
+        self.pack.as_ref().map(Pack::current_a)
     }
 
     /// One tick: moves the rotor speeds toward the commanded speeds, then returns the wrench for this tick.
     /// `levels` are DShot levels by DShot line, 1..=2000, and 0 means Stop.
     pub fn step(&mut self, levels: [u16; 4], truth: &Truth, wind_ned_ms: [f64; 3], dt_us: u64) -> Wrench {
         let dt = dt_us as f64 * 1e-6;
-        let commands = levels.map(|level| self.speed_command(level));
+        let volts = self.pack.as_ref().map(Pack::volts);
+        let commands = levels.map(|level| self.speed_command(level, volts));
         for (w, command) in self.rotor_speed.iter_mut().zip(commands) {
             let tau = if command > *w { self.time_constant_up } else { self.time_constant_down };
             // Exact for a first-order lag whose command is constant over the tick.
             *w += (command - *w) * (1.0 - (-dt / tau).exp());
+        }
+
+        if let Some(pack) = self.pack.as_mut() {
+            // The rotors' electrical power draws the pack; the sagged volts reach the next tick's speed command.
+            let power = pack.demand_w(self.rotor_speed);
+            pack.step_power(power, dt, self.rest_override);
         }
 
         let mut force = [0.0, 0.0, 0.0];
@@ -142,12 +212,34 @@ impl Plant {
         self.rotor_speed = speeds_rads;
     }
 
-    /// Level 0 is Stop; otherwise linear from (level_min, speed_at_level_min) to (level_max, max_rotor_speed).
-    fn speed_command(&self, level: u16) -> f64 {
+    /// The commanded speed at the given pack volts (None = the model's reference volts).
+    /// Level 0 is Stop. `Linear`: linear from (level_min, speed_at_level_min) to (level_max, max_rotor_speed), no voltage.
+    /// `TopEnd`: the same line up to the knee, then `w_knee + slope d - curvature d^2`, times (volts / ref)^exponent.
+    pub fn speed_for(&self, level: u16, volts: Option<f64>) -> f64 {
+        self.speed_command(level, volts)
+    }
+
+    fn speed_command(&self, level: u16, volts: Option<f64>) -> f64 {
         if level == 0 {
             return 0.0;
         }
-        let span = (level as f64 - self.level_min) / (self.level_max - self.level_min);
-        self.speed_at_level_min + span * (self.max_rotor_speed - self.speed_at_level_min)
+        let level = level as f64;
+        let line = |l: f64| {
+            let span = (l - self.level_min) / (self.level_max - self.level_min);
+            self.speed_at_level_min + span * (self.max_rotor_speed - self.speed_at_level_min)
+        };
+        match self.model {
+            MotorModel::Linear => line(level),
+            MotorModel::TopEnd(t) => {
+                let w = if level <= t.knee_level {
+                    line(level)
+                } else {
+                    let d = level - t.knee_level;
+                    line(t.knee_level) + t.slope * d - t.curvature * d * d
+                };
+                let scale = volts.map_or(1.0, |v| (v.max(0.0) / t.ref_volts).powf(t.volt_exponent));
+                w * scale
+            }
+        }
     }
 }

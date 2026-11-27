@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod log;
 pub mod math;
+pub mod pack;
 pub mod pilot;
 pub mod plant;
 pub mod replay;
@@ -16,4 +17,5 @@ pub mod slow_sensors;
 pub mod verdict;
 
 pub use backend::{Backend, NativeBackend, Reaction, Start, Touchdown, Truth};
-pub use plant::{Plant, Wrench};
+pub use pack::{Pack, PackParams};
+pub use plant::{MotorModel, Plant, TopEnd, Wrench};
