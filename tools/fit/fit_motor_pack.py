@@ -4,6 +4,7 @@
   python3 -I tools/fit/fit_motor_pack.py curve     # exponent on pack volts, the top-end curve (needs rows)
   python3 -I tools/fit/fit_motor_pack.py pack      # OCV knots, capacity, R0, R1, tau from BAT volts/amps (5 logs)
   python3 -I tools/fit/fit_motor_pack.py power     # rotor electrical power against sum(w^3)
+  python3 -I tools/fit/fit_motor_pack.py fixture355  # marv-sim/tests/data/log355_bat.csv (BAT only)
   python3 -I tools/fit/fit_motor_pack.py fixtures  # marv-sim/tests/data/*.csv (needs rows)
 
 Needs numpy and scipy. Run it from the repository root; the flight logs are read from `dflog.FLIGHTS`.
@@ -94,8 +95,18 @@ def bat(n):
 
 
 def pack():
-    data = {n: bat(n) for n in (314, 344, 349, 316, 281)}
-    FREE = [3, 4, 5, 6]
+    def decimate(t, v, i, k=10):  # 10 Hz -> 1 Hz block means: the state is slow, the fit is 10x cheaper
+        m = len(t) // k * k
+        return tuple(a[:m].reshape(-1, k).mean(1) for a in (t, v, i))
+    data = {n: decimate(*bat(n)) for n in (314, 344, 349, 316, 281, 355)}
+    FREE = list(range(1, 11))  # every knot but SOC 0 (never reached; kept at 3.30 so the table stays monotone) and the logged full-pack rest; 355 runs to the end-of-pack knee
+
+    def start(n, t, v, i, r0, soc0, cell):
+        """State of charge at the first sample. 355 does not start full: it is the table's inverse at the first rest volts (as the
+        simulator and tests/realism.rs do), so the upper knots are fitted too; the others start near 1."""
+        if n == 355:
+            return float(np.interp((v[:1].mean() + r0 * i[:1].mean()) / 4, cell, SOC))
+        return min(1.0, soc0)
 
     def sim(t, i, c_ah, r0, r1, tau, soc0, cell):
         v, soc, vrc = np.empty(len(t)), soc0, 0.0
@@ -120,22 +131,24 @@ def pack():
             t, v, i = data[n]
             m = v > 10
             w = np.where(v[m] < 14.8, 3.0, 1.0)  # the low end decides the minimum
-            out.append((sim(t, i, c, r0, r1, tau, min(1.0, soc0[j]), cell) - v)[m] * w)
+            if n == 355:
+                w = w * np.where(v[m] < 14.4, 3.0, 1.0)  # the knee: LOW (14.32 V) and CRITICAL (13.55 V) crossings
+            out.append((sim(t, i, c, r0, r1, tau, start(n, t, v, i, r0, soc0[j], cell), cell) - v)[m] * w)
         return np.concatenate(out)
-    x0 = [2.0, 0.022, 0.013, 24.0] + list(CELL[FREE]) + [1.0] * len(data)
-    lo = [0.8, 0, 0, 1.0] + [3.4] * len(FREE) + [0.95] * len(data)
-    hi = [4.0, 0.1, 0.1, 200.0] + [3.95] * len(FREE) + [1.0] * len(data)
+    x0 = [2.0, 0.022, 0.013, 24.0] + list(CELL[FREE]) + [1.0] * (len(data) - 1) + [0.8]
+    lo = [0.8, 0, 0, 1.0] + [2.9] * len(FREE) + [0.95] * (len(data) - 1) + [0.6]
+    hi = [4.0, 0.1, 0.1, 200.0] + [4.14] * len(FREE) + [1.0] * len(data)
     r = least_squares(resid, x0, bounds=(lo, hi), x_scale=[1, .01, .01, 10] + [.1] * len(FREE) + [.05] * len(data))
     c, r0, r1, tau, cell, soc0 = unpack(r.x)
-    print('C=%.3f Ah R0=%.1f mOhm R1=%.1f mOhm tau=%.1f s; soc0 %s' % (c, r0 * 1e3, r1 * 1e3, tau, np.round(soc0, 3)))
+    print('C=%.3f Ah R0=%.1f mOhm R1=%.1f mOhm tau=%.1f s; soc0 %s' % (c, r0 * 1e3, r1 * 1e3, tau, np.round(soc0[:-1], 3)))
     print('cell OCV at soc', list(SOC), '\n  ', [round(float(a), 3) for a in cell])
     for j, n in enumerate(data):
         t, v, i = data[n]
-        vm = sim(t, i, c, r0, r1, tau, min(1.0, soc0[j]), cell)
+        vm = sim(t, i, c, r0, r1, tau, start(n, t, v, i, r0, soc0[j], cell), cell)
         m = v > 10
         print('  log %d rms %.3f V; min log %.2f model %.2f; at max current (%.1f A) log %.2f model %.2f' % (
             n, np.sqrt(np.mean((vm - v)[m] ** 2)), v[m].min(), vm[m].min(), i.max(), v[np.argmax(i)], vm[np.argmax(i)]))
-    for n in (314, 344, 349, 316, 281, 286):  # plain regressions V = a - R I - k Ah for comparison
+    for n in (314, 344, 349, 316, 281, 286, 355):  # plain regressions V = a - R I - k Ah for comparison
         t, v, i = bat(n)
         ah = np.cumsum(i * np.diff(t, prepend=t[0])) / 3600
         ok = v > 10
@@ -184,5 +197,12 @@ def fixtures():
     print('wrote fixtures')
 
 
+def fixture355():
+    t, v, i = bat(355)
+    np.savetxt('marv-sim/tests/data/log355_bat.csv', np.stack([t, v, i], 1), delimiter=',', fmt='%.3f',
+               header='t_s,volts,amps: log 355 BAT at 10 Hz (full flight to the end-of-pack knee, rest after landing)', comments='# ')
+    print('wrote log355_bat.csv')
+
+
 if __name__ == '__main__':
-    {'rows': rows, 'curve': curve, 'pack': pack, 'power': power, 'fixtures': fixtures}[sys.argv[1]]()
+    {'rows': rows, 'curve': curve, 'pack': pack, 'power': power, 'fixtures': fixtures, 'fixture355': fixture355}[sys.argv[1]]()

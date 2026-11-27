@@ -1,5 +1,5 @@
 //! M2 validation: the top-end motor curve and the sagging pack against the flight logs.
-//! Fixtures in tests/data come from tools/fit/fit_motor_pack.py (logs 314, 316, 344, 349, 281, 286).
+//! Fixtures in tests/data come from tools/fit/fit_motor_pack.py (logs 314, 316, 344, 349, 281, 286, 355).
 
 use marv_card::{Card, Env};
 use marv_sim::pack::{Pack, PackParams, open_circuit_volts};
@@ -166,6 +166,49 @@ fn log344_minimum_volts_and_peak_current() {
     assert!((vmin_log - 14.15).abs() < 0.01);
     assert!((vmin_model - 14.15).abs() <= 0.2, "model min {vmin_model}");
     assert!((v_at_imax_model - v_at_imax_log).abs() <= 0.2, "at the peak current: {v_at_imax_model} vs {v_at_imax_log}");
+}
+
+/// First time the 1 s mean (centred, 10 samples) of `v` is below `thr` after `t_min`.
+fn first_below(t: &[f64], v: &[f64], thr: f64, t_min: f64) -> f64 {
+    for k in 0..t.len() {
+        let (a, b) = (k.saturating_sub(5), (k + 5).min(t.len()));
+        let mean = v[a..b].iter().sum::<f64>() / (b - a) as f64;
+        if t[k] > t_min && mean < thr {
+            return t[k];
+        }
+    }
+    f64::NAN
+}
+
+/// Log 355 (flown to the end of the pack): the logged current replayed from the rest voltage at the start. LOW (14.32 V) and
+/// CRITICAL (13.55 V) cross within 3 s of the log, on a 1 s mean; the pack rests near the logged 13.72 V afterwards.
+#[test]
+fn log355_low_and_critical_crossings() {
+    let rows = csv("log355_bat.csv");
+    let (t, vlog): (Vec<f64>, Vec<f64>) = rows.iter().map(|r| (r[0], r[1])).unzip();
+    let p = PackParams::default();
+    // Initial state of charge from the first rest volts, as the log's start has ~0.7 A on the pack.
+    let v0 = vlog[..10].iter().sum::<f64>() / 10.0 + p.r0 * rows[..10].iter().map(|r| r[2]).sum::<f64>() / 10.0;
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..50 {
+        let m = 0.5 * (lo + hi);
+        if open_circuit_volts(&p, m) < v0 { lo = m } else { hi = m }
+    }
+    let mut pack = Pack::new(p, 0.5 * (lo + hi));
+    let mut prev_t = t[0] - 0.1;
+    let vm: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            let v = pack.step_current(r[2], r[0] - prev_t, None);
+            prev_t = r[0];
+            v
+        })
+        .collect();
+    let (low_log, low_model) = (first_below(&t, &vlog, 14.32, 400.0), first_below(&t, &vm, 14.32, 400.0));
+    let (crit_log, crit_model) = (first_below(&t, &vlog, 13.55, 400.0), first_below(&t, &vm, 13.55, 400.0));
+    println!("log 355: LOW log {low_log:.1} s model {low_model:.1} s; CRITICAL log {crit_log:.1} s model {crit_model:.1} s");
+    assert!((low_model - low_log).abs() <= 3.0, "LOW {low_model} vs {low_log}");
+    assert!((crit_model - crit_log).abs() <= 3.0, "CRITICAL {crit_model} vs {crit_log}");
 }
 
 /// What 44 A does to a pack at the state of charge where log 344 reached its minimum (soc 0.38): the instantaneous drop is

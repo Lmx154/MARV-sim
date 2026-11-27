@@ -67,11 +67,15 @@ and 286 (MOT.C, ESC eRPM / 7 * 2 pi / 60, BAT volts), pinned by the vendor point
 over levels 400-950 (a free piecewise-linear curve: 1.9 %). Above level ~950 nothing is logged: the curve there is the vendor point
 and a smooth slope (0.99 rad/s per level at the knee, 0.92 at 908, 0.66 at 2000); UNKNOWN whether the vendor figure is loaded.
 
-**Pack** (`pack.rs`): open-circuit volts by state of charge (per cell 4.15 V at full, 3.84 at 0.6, 3.78 at 0.4, 3.744 at 0.3,
-3.684 at 0.2, 3.6 at 0.1, 3.3 at 0), 4 cells (full pack rests at 16.6 V as logged), effective capacity 2.294 A.h (the logged
-current integrates to 1.2-1.7 A.h per flight, rest voltage 14.8-15.0 V at the end), ohmic R0 = 22.5 mOhm, one slow pair
-R1 = 16.9 mOhm with tau = 46 s (total DC 39 mOhm; the instantaneous BAT steps give 14-20 mOhm). Fitted to the BAT volts and amps
-of logs 314, 316, 344, 349 and 281 (rms 0.04-0.05 V). Current = (38 W + 9.57e-8 W/(rad/s)^3 * sum w^3) / V, a fit of V*I against
+**Pack** (`pack.rs`): open-circuit volts by state of charge (per cell 4.15 V at full, 4.094 at 0.9, 3.865 at 0.6, 3.82 at 0.5,
+3.796 at 0.4, 3.766 at 0.3, 3.733 at 0.2, 3.672 at 0.1, 3.395 at 0.05, 3.30 at 0), 4 cells (full pack rests at 16.6 V as logged),
+effective capacity 2.106 A.h (the logged current integrates to 1.2-1.7 A.h per flight), ohmic R0 = 23.0 mOhm, one slow pair
+R1 = 17.9 mOhm with tau = 49.4 s (total DC 41 mOhm). Fitted to the BAT volts and amps of logs 314, 316, 344, 349, 281 and 355
+(rms 0.03-0.05 V; `fit_motor_pack.py pack`, on 1 Hz block means). Log 355 was flown to the end of the pack (1.442 A.h, rest 13.72 V
+after landing); it starts at the table's inverse of its first rest volts, so the knots 0.05-0.9 and the capacity are fitted to it
+together with the others. That fixes the earlier table, which was too high below SOC 0.2: replaying 355's current, LOW (14.32 V)
+crosses 2.1 s early and CRITICAL (13.55 V) 0.2 s late (1 s mean; before: 3 s early and 11.6 s late), checked in `realism.rs`.
+Current = (38 W + 9.57e-8 W/(rad/s)^3 * sum w^3) / V, a fit of V*I against
 the ESC speeds (rms 1.3 A of 14 A mean). The current of one tick sets the next tick's volts. The scenario's `battery.volts` is the
 pack's **rest** voltage (default 16.0 V); the plant and the battery monitor see it minus the sag.
 

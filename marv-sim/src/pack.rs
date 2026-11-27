@@ -1,12 +1,12 @@
 //! The battery pack: open-circuit voltage against state of charge, an ohmic resistance and one slow RC pair.
-//! Fitted to the BAT volts and amps of flight logs 314, 316, 344, 349 and 281 (`tools/fit/fit_pack.py`); numbers and the data
+//! Fitted to the BAT volts and amps of flight logs 314, 316, 344, 349, 281 and 355 (`tools/fit/fit_motor_pack.py pack`); numbers and the data
 //! behind them are in `docs/vehicle-model.md`.
 
 /// State-of-charge knots of the per-cell open-circuit table.
 const SOC: [f64; 12] = [0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 /// Open-circuit volts per cell at each knot. The top is the logged rest voltage of a full pack (16.6 V / 4); the knots at
-/// 0.2..0.5 are fitted, the rest are a generic LiPo curve.
-const CELL_V: [f64; 12] = [3.30, 3.50, 3.60, 3.684, 3.744, 3.78, 3.803, 3.84, 3.90, 3.98, 4.08, 4.15];
+/// 0.05..0.9 are fitted (log 355 runs to the end-of-pack knee; SOC 0 is never reached and stays 3.30).
+const CELL_V: [f64; 12] = [3.30, 3.395, 3.672, 3.733, 3.766, 3.796, 3.82, 3.865, 3.925, 3.992, 4.094, 4.15];
 
 /// Pack parameters (4S).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,10 +30,10 @@ impl Default for PackParams {
     fn default() -> Self {
         PackParams {
             cells: 4.0,
-            capacity_ah: 2.294,
-            r0: 0.0225,
-            r1: 0.0169,
-            tau_s: 46.0,
+            capacity_ah: 2.106,
+            r0: 0.0230,
+            r1: 0.0179,
+            tau_s: 49.4,
             base_power_w: 37.97,
             power_per_w3: 9.567e-8,
             v_floor: 6.0,

@@ -8,7 +8,7 @@ SC = {'c': .01, 'C': .01, 'e': .01, 'E': .01}
 
 FLIGHTS = '/home/luis/Documents/MARV-V2-drivers/_plan/flights/'
 LOGS = {314: '20261123-flight-c', 344: '20261125-field', 349: '20261125-field3', 316: '20261123-flight-d',
-        281: '20261122-eskf3-flight2', 286: '20261122-eskf3-flight3'}
+        281: '20261122-eskf3-flight2', 286: '20261122-eskf3-flight3', 355: '20261127-field2'}
 
 
 def path(n, root=FLIGHTS):
