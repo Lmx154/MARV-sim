@@ -34,32 +34,6 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
-/// The firmware checkout this sim was built against (MARV-V2-firmware, mission-switch line) has no `sim-fault` feature and none
-/// of the simulator test hooks below. Inherent methods win over these trait methods, so a firmware that has the hooks is used
-/// as before; without them the hands-off trace columns read neutral values (`yaw_inject`/`yaw_hold`, `--x-inf`, the anchor,
-/// track-fault, hover and touchdown columns of the `hands_off` line are NOT measured) and the verdicts are unaffected.
-trait SimHooks {
-    fn sim_anchor(&self) -> Option<([f32; 2], f32)> {
-        None
-    }
-    fn sim_clear_track_error(&mut self) {}
-    fn sim_track_fault(&self) -> bool {
-        false
-    }
-    fn sim_hover(&self) -> (f32, f32, bool, Option<f32>) {
-        (1.0, 1.0, false, None)
-    }
-    fn sim_td(&self) -> (u64, u64, bool) {
-        (0, 0, false)
-    }
-}
-impl<E: Estimator, C: Controller, A: Allocator> SimHooks for Flight<E, C, A> {}
-
-trait SimYaw {
-    fn sim_rotate_yaw(&mut self, _rad: f32) {}
-}
-impl<const RV: usize> SimYaw for SteerMix<'_, RV> {}
-
 const TICK_US: u64 = 125;
 /// The ESC exchange: every 8 ticks, 1 kHz.
 const ESC_TICKS: u64 = 8;
