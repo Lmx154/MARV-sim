@@ -5,11 +5,11 @@
 
 use fw_core::handshake::Handshake;
 use fw_core::rc::{RcSample, RcSource, Sticks};
-use fw_flight::alloc::CardAllocator;
+use fw_flight::alloc::{CardAllocator, MapAllocator};
 use fw_core::esc::{LINES, line_of_element};
 use fw_flight::esc::hold;
 use fw_flight::gate::MotorCommand;
-use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
+use fw_flight::gnc::{Allocation, Allocator, Controller, Estimator, MotorObs, Sensors, Setpoint, ThrustTorque};
 use fw_flight::gnc::NavState;
 use fw_flight::learn_store::{self, Saved, Start as LearnStart};
 use fw_flight::mahony::Mahony;
@@ -57,6 +57,97 @@ static PACK_V: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static LEARN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LOAD_MAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static SAVE_MAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// M4: `--mot-map N` (0 learned, the default; 1 card) for the allocator's boot selection when `--load-map` is given;
+/// `--alloc card-line` flies MapAllocator on the card's line with every knot covered (G7, invariant 6); `--no-plateau`
+/// (sim fault) withholds the plateau input from the allocator (G5's negative control).
+static MOT_MAP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+static ALLOC_CARD_LINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--alloc compare`: fly CardAllocator and run MapAllocator on the card line beside it on the same demand (G7).
+static ALLOC_COMPARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NO_PLATEAU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The allocator the run flies: the card's (no map loaded) or MapAllocator (M4).
+enum SimAlloc {
+    Card(CardAllocator),
+    /// The allocator and the board time of its first plateau input, us.
+    Map(MapAllocator, Option<u64>),
+    /// Flown, shadow, (steps, max |level difference|, steps with different flags).
+    Compare(CardAllocator, MapAllocator, (u64, u16, u64)),
+}
+
+impl Drop for SimAlloc {
+    fn drop(&mut self) {
+        if let SimAlloc::Compare(_, _, (n, dl, flags)) = self {
+            println!("alloc_compare: steps {n} max_dlevel {dl} flag_mismatch_steps {flags}");
+        }
+        if let SimAlloc::Map(a, first) = self {
+            println!("alloc_end: plateau_first_us {first:?} vbar {:.3} t_hi {:.3}", a.vbar(), a.t_hi());
+        }
+    }
+}
+
+impl Allocator for SimAlloc {
+    fn allocate(&mut self, demand: &ThrustTorque) -> Allocation {
+        match self {
+            SimAlloc::Card(a) => a.allocate(demand),
+            SimAlloc::Map(a, _) => a.allocate(demand),
+            SimAlloc::Compare(c, m, (n, dl, flags)) => {
+                let (x, y) = (c.allocate(demand), m.allocate(demand));
+                *n += 1;
+                for (a, b) in x.levels.level.iter().zip(y.levels.level) {
+                    *dl = (*dl).max(a.abs_diff(b));
+                }
+                *flags += u64::from(x.saturation != y.saturation);
+                x
+            }
+        }
+    }
+    fn observe(&mut self, obs: &MotorObs) {
+        let mut o = *obs;
+        if flag(&NO_PLATEAU) {
+            o.plateau = [None; 4];
+        }
+        match self {
+            SimAlloc::Card(a) => a.observe(&o),
+            SimAlloc::Map(a, first) => {
+                if first.is_none() && o.plateau.iter().any(Option::is_some) {
+                    *first = Some(o.t_us);
+                    println!("alloc_plateau: t_us {} lines {:?}", o.t_us, o.plateau);
+                }
+                a.observe(&o);
+            }
+            SimAlloc::Compare(c, m, _) => {
+                c.observe(&o);
+                m.observe(&MotorObs { pack_v: None, ..o });
+            }
+        }
+    }
+}
+
+/// The boot selection as on the board (`alloc::select` after `learn_store::start` on the card learner).
+fn sim_alloc() -> SimAlloc {
+    if flag(&ALLOC_CARD_LINE) || flag(&ALLOC_COMPARE) {
+        let line = fw_flight::alloc::card_theta();
+        let a = MapAllocator::learned(&[line; 4], &[[true; KNOTS]; 4], &[false; 4], &fw_flight::motor_learn::Prior(line))
+            .expect("card line map");
+        if flag(&ALLOC_COMPARE) {
+            println!("alloc: CardAllocator flown, MapAllocator(card line, pack_v None) beside it (G7)");
+            return SimAlloc::Compare(CardAllocator::new(), a, (0, 0, 0));
+        }
+        println!("alloc: MapAllocator on the card line (G7)");
+        return SimAlloc::Map(a, None);
+    }
+    let Some(path) = LOAD_MAP.get() else {
+        return SimAlloc::Card(CardAllocator::new());
+    };
+    let saved = load_map(path).unwrap_or_else(|e| panic!("--load-map {}: {e}", path.display()));
+    let mut l = Flight::<Mahony, CascadedPid, CardAllocator>::card_learner();
+    let start = learn_store::start(&mut l, &saved);
+    let (a, text, warn) = fw_flight::alloc::select(MOT_MAP.get().copied().unwrap_or(0), start, &l);
+    let (cov, top) = a.levels();
+    println!("alloc: {}{text} (L_cov {cov:?}, L_top {top:?}, T_hi {:.3} N)", if warn { "WARNING " } else { "" }, a.t_hi());
+    SimAlloc::Map(a, None)
+}
 /// `--mass-scale`, `--cog`, `--speed-scale`, `--top-speed`: the plant knobs (default = the card's plant).
 static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
 /// The truth yaw (rad, f64 bits) of the plant at the flight step about to run, for the `yaw_hold` hook in `Mix3`.
@@ -252,6 +343,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--linear-motor" => Some(&LINEAR_MOTOR),
             "--pack-v" => Some(&PACK_V),
             "--learn" => Some(&LEARN),
+            "--no-plateau" => Some(&NO_PLATEAU),
             _ => None,
         };
         if let Some(sw) = switch {
@@ -296,6 +388,12 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--load-map" => {
                 let _ = LOAD_MAP.set(PathBuf::from(value));
             }
+            "--mot-map" => {
+                let _ = MOT_MAP.set(value.parse::<i32>().ok().filter(|v| (0..=1).contains(v)).ok_or(format!("--mot-map: {value} is not 0 or 1"))?);
+            }
+            "--alloc" if value == "card-line" => ALLOC_CARD_LINE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--alloc" if value == "compare" => ALLOC_COMPARE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--alloc" => return Err(format!("--alloc: {value} is not card-line or compare")),
             "--save-map" => {
                 let _ = SAVE_MAP.set(PathBuf::from(value));
             }
@@ -2408,7 +2506,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     }
     let (ran, flight_steps, mut trace, ho) = match steer_cfg {
         None | Some(SteerCfg { est: EstKind::Mahony, .. }) => {
-            let flight = Flight::new(Mahony::new(&tuning), CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
+            let flight = Flight::new(Mahony::new(&tuning), CascadedPid::new(&tuning, IMU_RATE_HZ), sim_alloc(), &tuning, handshake);
             let flight = apply_param_gains(flight)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
@@ -2423,7 +2521,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
             let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
             let est = Mix3 { mix, info: info3.clone(), inject, hold, last_yaw: None };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
+            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), sim_alloc(), &tuning, handshake);
             let flight = apply_param_gains(flight)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
@@ -2434,7 +2532,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let aiding = if cfg.est == EstKind::Eskf1 { Aiding::Imu } else { Aiding::ImuBaro };
             let eskf = Eskf::with_aiding(&t, aiding).map_err(|e| format!("Eskf: {e:?}"))?;
             let est = Steering { eskf, info: info.clone() };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
+            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), sim_alloc(), &tuning, handshake);
             let flight = apply_param_gains(flight)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
