@@ -11,7 +11,9 @@ use fw_flight::esc::hold;
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
 use fw_flight::gnc::NavState;
+use fw_flight::learn_store::{self, Saved, Start as LearnStart};
 use fw_flight::mahony::Mahony;
+use fw_flight::motor_learn::{KNOT_STEP, KNOTS, Learner};
 use fw_flight::eskf::{Aiding, Eskf, EskfStats, RING, code};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::mahony_baro::MahonyBaro;
@@ -26,7 +28,7 @@ use marv_sim::scenario::{Air, Cell, Ground, MagFaultKind, Map, Point, RcRow, Rot
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo};
 use marv_sim::verdict::{Check, Sample, Trace, judge};
-use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
+use marv_sim::{Backend, Knobs, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
 use std::cell::{Cell as StdCell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,16 @@ static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--linear-motor`: the old level-to-speed line with a constant pack voltage, instead of the top-end curve and the sagging pack.
 static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--pack-v`: the plant's pack volts reach `FlightInputs.pack_v` (at the battery monitor's 10 Hz, as the board hands
+/// the battery sample over); without it `pack_v` is None as before. `--learn`: the firmware's motor learner is
+/// attached (it learns only with pack volts). `--load-map FILE` starts it from a saved map (`learn_store::start`);
+/// `--save-map FILE` writes the map at the end of the run (`learn_store::merge` of the loaded map and the live one).
+static PACK_V: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LEARN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOAD_MAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SAVE_MAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// `--mass-scale`, `--cog`, `--speed-scale`, `--top-speed`: the plant knobs (default = the card's plant).
+static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
 /// The truth yaw (rad, f64 bits) of the plant at the flight step about to run, for the `yaw_hold` hook in `Mix3`.
 /// `--pilot-speed <m/s>`: PILOT_SPEED_XY through Flight::set_pilot_speed_xy before arming (hands-off campaign H13 item 5).
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -94,7 +106,13 @@ Every run gives the radio HEARTBEAT time fresh at every flight step (the step's 
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
 every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
 The plant is the top-end motor curve with a sagging pack (the scenario's battery volts are the pack's rest voltage) unless
---linear-motor: the old level-to-speed line, no voltage dependence, the monitor sees the scenario's volts unsagged.";
+--linear-motor: the old level-to-speed line, no voltage dependence, the monitor sees the scenario's volts unsagged.
+M4 harness (all off by default; the defaults are the plain plant and pack_v None): --pack-v passes the plant's pack volts to
+FlightInputs.pack_v (10 Hz); --learn attaches the firmware's motor learner (it learns only with --pack-v); --load-map <file> starts
+it from a saved map (learn_store::start; the file is the station's NAME,VALUE form of LRN_VER, LRN_CARD, LRN_KF, LRN_Mm_Pj);
+--save-map <file> writes learn_store::merge(loaded map, live map) at the end of the run; `learn_start` / `learn_end` lines report
+the starting map and the knot coverage by motor. Plant knobs: --mass-scale <s> (card mass x s, inertia unchanged), --cog <x_m>,<y_m>
+(centre of mass offset), --speed-scale <line>,<s> and --top-speed <line>,<rad/s> (DShot line 0-3, repeatable).";
 
 /// `--noaid-sigma`: replaces `Tuning::nav_noaid_sigma_m` (the armed no-aid position hold's sigma) for every estimator.
 static NOAID_SIGMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -222,6 +240,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     let mut shadow = None;
     let (mut estimator, mut preroll) = (None, None);
     let mut windows = Vec::new();
+    let mut knobs = Knobs::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -231,6 +250,8 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--no-heartbeat" => Some(&NO_HEARTBEAT),
             "--x-inf" => Some(&X_INF),
             "--linear-motor" => Some(&LINEAR_MOTOR),
+            "--pack-v" => Some(&PACK_V),
+            "--learn" => Some(&LEARN),
             _ => None,
         };
         if let Some(sw) = switch {
@@ -271,6 +292,31 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     return Err(format!("--tuning-override: {value}: notch_harmonics is 1, 2 or 3"));
                 }
                 TUNING_OVERRIDE.lock().unwrap().push((name.to_string(), v));
+            }
+            "--load-map" => {
+                let _ = LOAD_MAP.set(PathBuf::from(value));
+            }
+            "--save-map" => {
+                let _ = SAVE_MAP.set(PathBuf::from(value));
+            }
+            "--mass-scale" => {
+                knobs.mass_scale = value.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or(format!("--mass-scale: {value} is not a positive number"))?;
+            }
+            "--cog" => {
+                let bad = || format!("--cog: {value} is not <x_m>,<y_m>");
+                let (a, b) = value.split_once(',').ok_or_else(bad)?;
+                let (a, b) = (a.parse::<f64>().map_err(|_| bad())?, b.parse::<f64>().map_err(|_| bad())?);
+                if !(a.is_finite() && b.is_finite() && a.abs() < 0.5 && b.abs() < 0.5) {
+                    return Err(bad());
+                }
+                knobs.cog_xy_m = [a, b];
+            }
+            "--speed-scale" | "--top-speed" => {
+                let bad = || format!("{flag}: {value} is not <dshot line 0-3>,<number>");
+                let (l, v) = value.split_once(',').ok_or_else(bad)?;
+                let line = l.parse::<usize>().ok().filter(|l| *l < 4).ok_or_else(bad)?;
+                let v = v.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(bad)?;
+                if flag == "--speed-scale" { knobs.speed_scale[line] = v } else { knobs.top_speed_rads[line] = Some(v) }
             }
             "--preroll" => {
                 let s = value.parse::<f64>().map_err(|_| format!("--preroll: {value} is not a number"))?;
@@ -330,6 +376,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
         return Err("--seed is required with --scenario".into());
     }
     let steer = estimator.map(|est| SteerCfg { est });
+    let _ = KNOBS.set(knobs);
     Ok(Some(Args {
         steer,
         preroll,
@@ -1196,6 +1243,86 @@ impl Faults {
     }
 }
 
+/// A saved map file: the station's parameter file form, `LRN_VER`, `LRN_CARD`, `LRN_KF` and `LRN_Mm_Pj` as NAME,VALUE
+/// lines (a name that is missing keeps its default, 0 = nothing saved).
+fn load_map(path: &Path) -> Result<Saved, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut saved = Saved::NONE;
+    for (name, v) in parse_param_file(&text)? {
+        let int = || if v.fract() == 0.0 && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX) { Ok(v as i32) } else { Err(format!("{name}: {v} is not an i32")) };
+        match name.as_str() {
+            "LRN_VER" => saved.version = int()?,
+            "LRN_CARD" => saved.card = int()?,
+            "LRN_KF" => saved.kf = v as f32,
+            _ => {
+                let pair = name.strip_prefix("LRN_M").and_then(|r| r.split_once("_P")).and_then(|(m, j)| Some((m.parse::<usize>().ok()?, j.parse::<usize>().ok()?)));
+                match pair {
+                    Some((m, j)) if m < 4 && j < learn_store::PAIRS => saved.pairs[m][j] = int()?,
+                    _ => return Err(format!("{name}: not a learned-map parameter")),
+                }
+            }
+        }
+    }
+    Ok(saved)
+}
+
+fn save_map(path: &Path, s: &Saved) -> Result<(), String> {
+    let mut text = format!("# marv-run learned motor map (LRN_*), station parameter file form\nLRN_VER,{}\nLRN_CARD,{}\nLRN_KF,{}\n", s.version, s.card, s.kf);
+    for (m, row) in s.pairs.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            text.push_str(&format!("LRN_M{m}_P{j},{v}\n"));
+        }
+    }
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+/// One motor's 17 knots as `level:theta/count` (count = weight / COUNT_UNIT).
+fn knots_text(theta: &[f32; KNOTS], w: &[f32; KNOTS]) -> String {
+    (0..KNOTS).map(|k| format!("{}:{:.2}/{}", k as u16 * KNOT_STEP, theta[k], (w[k] / learn_store::COUNT_UNIT) as u32)).collect::<Vec<_>>().join(" ")
+}
+
+/// The learner's starting map (after `learn_store::start`) against the saved one it was started from.
+fn print_start(l: &Learner, saved: &Saved, start: LearnStart) {
+    let live = l.live_map();
+    println!("learn_start: {start:?} saved ver {} card {} kf {}", saved.version, saved.card, saved.kf);
+    let mut equal = true;
+    for m in 0..4 {
+        let (mut st, mut sw) = ([0.0f32; KNOTS], [0.0f32; KNOTS]);
+        for k in 0..KNOTS {
+            let p = l.prior().0[k];
+            let (t, w) = match (matches!(start, LearnStart::Saved(_)), learn_store::unhalf(saved.knot(m, k), p)) {
+                (true, Some(tw)) => tw,
+                _ => (p, 0.0),
+            };
+            (st[k], sw[k]) = (t, w);
+            equal &= live.theta[m][k] == t && live.w[m][k] == w;
+        }
+        println!("learn_start: saved m{m} {}", knots_text(&st, &sw));
+        println!("learn_start: learner m{m} {}", knots_text(&live.theta[m], &live.w[m]));
+    }
+    let kf_saved = if matches!(start, LearnStart::Saved(_)) && saved.kf != 0.0 { saved.kf } else { l.kf_card() };
+    println!("learn_start: kf learner {} saved {kf_saved}", live.kf);
+    println!("learn_start: learner start map equals saved: {}", equal && live.kf == kf_saved);
+}
+
+/// The end of a run with a learner: the live map, the coverage by motor, and the merged map saved when asked.
+fn finish_learner(l: &Learner, stored: &Saved) {
+    let live = l.live_map();
+    for m in 0..4 {
+        let covered: Vec<usize> = (0..KNOTS).filter(|&k| l.covered(m, k)).collect();
+        println!("learn_end: m{m} covered {}/{KNOTS} knots {:?} top {:?} plateau {} fault {}", covered.len(), covered.iter().map(|k| *k as u16 * KNOT_STEP).collect::<Vec<_>>(), l.highest_covered_level(m), l.plateau(m), l.fault(m));
+        println!("learn_end: m{m} {}", knots_text(&live.theta[m], &live.w[m]));
+    }
+    println!("learn_end: kf {}", live.kf);
+    if let Some(path) = SAVE_MAP.get() {
+        let (merged, n) = learn_store::merge(stored, &live, l.prior(), l.kf_card());
+        match save_map(path, &merged) {
+            Ok(()) => println!("learn_end: saved {n} knots to {}", path.display()),
+            Err(e) => println!("learn_end: save to {} failed: {e}", path.display()),
+        }
+    }
+}
+
 /// Runs at most `ticks` base ticks (with a pilot, until its phase table ends); returns how many ticks and flight steps
 /// it made and what the verdict needs.
 fn run<E: Estimator, C: Controller, A: Allocator>(
@@ -1233,6 +1360,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
     let bcfg = fw_core::battery::Config { cells: bc[0] as i32, low_cell_v: bc[1] as f32, crt_cell_v: bc[2] as f32, timer_s: bc[3] as i32, act: bc[4] as i32 };
     let mut bmon = fw_core::battery::Monitor::new();
     let (mut bnext, mut bcell, mut barmed) = (0u64, 0u8, false);
+    let mut pack_v_last: Option<(f32, u64)> = None;
     let volts_at = |t: u64| -> f64 {
         let i = bvolts.partition_point(|r| r.0 <= t);
         if i == 0 { return bvolts[0].1; }
@@ -1255,6 +1383,19 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
     // see board time = scenario time + off; the log, the verdict trace and the ESC rule see scenario time.
     let off = preroll_ticks * TICK_US;
     flight.set_notch(MOTOR_POLES);
+    let mut learn_stored = Saved::NONE;
+    if flag(&LEARN) || LOAD_MAP.get().is_some() || SAVE_MAP.get().is_some() {
+        let learner: &'static mut Learner = Box::leak(Box::new(Flight::<E, C, A>::card_learner()));
+        if let Some(path) = LOAD_MAP.get() {
+            learn_stored = load_map(path).unwrap_or_else(|e| panic!("--load-map {}: {e}", path.display()));
+        }
+        let start = learn_store::start(learner, &learn_stored);
+        print_start(learner, &learn_stored, start);
+        if !flag(&PACK_V) {
+            println!("learn: note: no --pack-v, the learner pauses (no pack volts)");
+        }
+        flight.set_learner(learner);
+    }
     if let Some(&v) = PILOT_SPEED.get() {
         assert!(flight.set_pilot_speed_xy(v), "--pilot-speed {v} refused by Flight::set_pilot_speed_xy");
     }
@@ -1453,7 +1594,11 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if truth.t_us >= bnext {
                 bnext = truth.t_us + 100_000;
                 let t_ms = (truth.t_us + off) / 1000;
-                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { volts: world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
+                let pack_volts = world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32;
+                if flag(&PACK_V) {
+                    pack_v_last = Some((pack_volts, t_ms * 1000));
+                }
+                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { volts: pack_volts, t_ms }));
                 let cell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
                 if cell != bcell || MSN.with(|m| m.borrow().batt.is_empty()) {
                     MSN.with(|m| m.borrow_mut().batt.push((truth.t_us, cell)));
@@ -1475,7 +1620,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.set_command(StationCommand { command, link: if c.2 { CLink::Radio } else { CLink::Usb } });
                 cmd_now = Some(name);
             }
-            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us), pack_v: None });
+            let inputs_f = FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us), pack_v: pack_v_last };
+            let out_f = flight.step(&inputs_f);
+            flight.learn(&inputs_f, &out_f);
             if let Some(name) = cmd_now {
                 use fw_flight::hands_off::CommandResult;
                 let r = match flight.take_command_result() {
@@ -1557,6 +1704,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
         }
     }
     trace.baro_drift0_m = drift0.unwrap_or(0.0);
+    if let Some(l) = flight.learner() {
+        finish_learner(l, &learn_stored);
+    }
     (ran, flight_steps, trace, ho)
 }
 
@@ -2135,8 +2285,10 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
         }
         _ => scenario,
     };
-    let plant_card = plant_card(card, point, &map, &air);
+    let knobs = KNOBS.get().copied().unwrap_or_default();
+    let plant_card = knobs.scale_card(&plant_card(card, point, &map, &air));
     let mut plant = Plant::new(&plant_card, env)?;
+    plant.set_knobs(knobs);
     if !flag(&LINEAR_MOTOR) {
         plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
     }

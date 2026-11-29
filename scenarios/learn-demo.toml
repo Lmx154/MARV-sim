@@ -1,0 +1,47 @@
+# Learner demo (M4 harness): an air-start hover, then throttle steps up to full stick and down to 0.3, 3 s each, so the
+# motor learner covers the knots the levels pass. Run with --pack-v and --learn (or --save-map / --load-map). The hover
+# check is judged over the first 3 s only; the scenario is for the learned map, not for a verdict.
+[scenario]
+name = "learn-demo"
+duration_s = 54.00
+
+[initial]
+position_ned_m = [0.0, 0.0, 0.0]
+velocity_ned_ms = [0.0, 0.0, 0.0]
+roll_pitch_yaw_deg = [0.0, 0.0, 0.0]
+rates_rads = [0.0, 0.0, 0.0]
+rotors = "hover"
+
+[rc]
+script = [
+  { t_s = 0.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.00, arm = false },
+  { t_s = 0.020, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.00, arm = true },
+  { t_s = 0.040, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.50, arm = true },
+  { t_s = 3.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.55, arm = true },
+  { t_s = 6.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.60, arm = true },
+  { t_s = 9.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.65, arm = true },
+  { t_s = 12.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.70, arm = true },
+  { t_s = 15.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.75, arm = true },
+  { t_s = 18.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.80, arm = true },
+  { t_s = 21.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.85, arm = true },
+  { t_s = 24.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.90, arm = true },
+  { t_s = 27.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.95, arm = true },
+  { t_s = 30.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 1.00, arm = true },
+  { t_s = 33.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.70, arm = true },
+  { t_s = 36.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.50, arm = true },
+  { t_s = 39.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.45, arm = true },
+  { t_s = 42.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.40, arm = true },
+  { t_s = 45.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.35, arm = true },
+  { t_s = 48.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.30, arm = true },
+  { t_s = 51.000, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.50, arm = true },
+]
+
+[verdict]
+check = "hover"
+from_s = 2.0
+disturbance_s = 3.0
+settle_from_s = 2.5
+max_tilt_deg = 5.0
+max_nav_gap_deg = 5.0
+max_heading_change_deg = 10.0
+max_peak_tilt_deg = 10.0
