@@ -18,4 +18,4 @@ pub mod verdict;
 
 pub use backend::{Backend, NativeBackend, Reaction, Start, Touchdown, Truth};
 pub use pack::{Pack, PackParams};
-pub use plant::{MotorModel, Plant, TopEnd, Wrench};
+pub use plant::{Knobs, MotorModel, Plant, TopEnd, Wrench};

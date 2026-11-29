@@ -41,6 +41,36 @@ impl Default for TopEnd {
     }
 }
 
+/// Plant knobs for robustness runs (M4 harness). `Default` is today's plant exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Knobs {
+    /// Multiplies the card's mass (weight and acceleration; the inertia is left as it is). See [`Knobs::scale_card`].
+    pub mass_scale: f64,
+    /// Centre of mass offset from the card's reference point, body x (forward) and y (right), m; the rotor arms and
+    /// so the thrust torques are measured from it.
+    pub cog_xy_m: [f64; 2],
+    /// Multiplies the commanded rotor speed of the rotor on this DShot line.
+    pub speed_scale: [f64; 4],
+    /// Caps the commanded rotor speed (after `speed_scale`) of this DShot line, rad/s.
+    pub top_speed_rads: [Option<f64>; 4],
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        Knobs { mass_scale: 1.0, cog_xy_m: [0.0; 2], speed_scale: [1.0; 4], top_speed_rads: [None; 4] }
+    }
+}
+
+impl Knobs {
+    /// The card with the mass scaled: the plant (weight) and the backend (acceleration) both read the card's mass, so
+    /// both are built from the card this returns.
+    pub fn scale_card(&self, card: &Card) -> Card {
+        let mut c = card.clone();
+        c.mass.mass.v = c.mass.mass.v.map(|m| m * self.mass_scale);
+        c
+    }
+}
+
 /// The numbers are copied out of the card and the environment once; rotor arrays are by DShot line.
 pub struct Plant {
     mass: f64,
@@ -61,6 +91,7 @@ pub struct Plant {
     rotor_speed: [f64; 4],
     /// Thrust scale by DShot line (1.0 = the card; hands-off campaign `motor_thrust`).
     thrust_scale: [f64; 4],
+    knobs: Knobs,
     model: MotorModel,
     /// The pack under the rotors; None leaves the voltage at the model's reference (the Linear model never reads it).
     pack: Option<Pack>,
@@ -113,6 +144,7 @@ impl Plant {
             spin_sign,
             rotor_speed: [0.0; 4],
             thrust_scale: [1.0; 4],
+            knobs: Knobs::default(),
             model: MotorModel::Linear,
             pack: None,
             rest_override: None,
@@ -125,6 +157,11 @@ impl Plant {
         if matches!(model, MotorModel::TopEnd(_)) && self.pack.is_none() {
             self.pack = Some(Pack::new(PackParams::default(), 1.0));
         }
+    }
+
+    /// Sets the plant knobs (the mass scale is not read here: [`Knobs::scale_card`] puts it in the card).
+    pub fn set_knobs(&mut self, knobs: Knobs) {
+        self.knobs = knobs;
     }
 
     pub fn set_pack(&mut self, pack: Pack) {
@@ -150,7 +187,13 @@ impl Plant {
     pub fn step(&mut self, levels: [u16; 4], truth: &Truth, wind_ned_ms: [f64; 3], dt_us: u64) -> Wrench {
         let dt = dt_us as f64 * 1e-6;
         let volts = self.pack.as_ref().map(Pack::volts);
-        let commands = levels.map(|level| self.speed_command(level, volts));
+        let mut commands = levels.map(|level| self.speed_command(level, volts));
+        for (i, c) in commands.iter_mut().enumerate() {
+            *c *= self.knobs.speed_scale[i];
+            if let Some(top) = self.knobs.top_speed_rads[i] {
+                *c = c.min(top);
+            }
+        }
         for (w, command) in self.rotor_speed.iter_mut().zip(commands) {
             let tau = if command > *w { self.time_constant_up } else { self.time_constant_down };
             // Exact for a first-order lag whose command is constant over the tick.
@@ -169,7 +212,8 @@ impl Plant {
             let thrust = self.thrust_scale[i] * self.thrust_coefficient * self.rotor_speed[i] * self.rotor_speed[i];
             let push = [0.0, 0.0, -thrust];
             // Thrust torque from the arm, plus the reaction torque of the spinning rotor about z.
-            let arm = cross(self.rotor_position[i], push);
+            let r = self.rotor_position[i];
+            let arm = cross([r[0] - self.knobs.cog_xy_m[0], r[1] - self.knobs.cog_xy_m[1], r[2]], push);
             let reaction = self.spin_sign[i] * self.moment_coefficient * thrust;
             for k in 0..3 {
                 force[k] += push[k];
