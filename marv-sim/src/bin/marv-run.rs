@@ -65,6 +65,8 @@ static ALLOC_CARD_LINE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// `--alloc compare`: fly CardAllocator and run MapAllocator on the card line beside it on the same demand (G7).
 static ALLOC_COMPARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NO_PLATEAU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--erpm-swap` (sim fault): eRPM of rotor speed `e` reported on line `line_of_element(e)`, the pre-M4-fix mapping.
+static ERPM_SWAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The allocator the run flies: the card's (no map loaded) or MapAllocator (M4).
 enum SimAlloc {
@@ -160,12 +162,13 @@ fn flag(f: &std::sync::atomic::AtomicBool) -> bool {
     f.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The eRPM the ESCs report, by DShot line, from the plant's rotor speeds (rad/s, element `e` = motor `e + 1`, which is
-/// line `line_of_element(e)`): rev/min times pole pairs, stamped `t_us` on the flight step's clock.
+/// The eRPM the ESCs report, by DShot line, from the plant's rotor speeds (rad/s, already by DShot line, plant.rs
+/// `step`): rev/min times pole pairs, stamped `t_us` on the flight step's clock. `--erpm-swap` (sim fault, the
+/// negative control) restores the old wrong mapping, speed `e` reported on line `line_of_element(e)`.
 fn erpm_lines(speeds_rads: [f64; 4], t_us: u64) -> [Option<(u32, u64)>; LINES] {
     let mut erpm = [None; LINES];
     for (e, w) in speeds_rads.iter().enumerate() {
-        let line = line_of_element(e).expect("four elements");
+        let line = if flag(&ERPM_SWAP) { line_of_element(e).expect("four elements") } else { e };
         let rpm = w.abs() * 60.0 / std::f64::consts::TAU;
         erpm[line] = Some(((rpm * f64::from(MOTOR_POLES / 2)).round() as u32, t_us));
     }
@@ -344,6 +347,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--pack-v" => Some(&PACK_V),
             "--learn" => Some(&LEARN),
             "--no-plateau" => Some(&NO_PLATEAU),
+            "--erpm-swap" => Some(&ERPM_SWAP),
             _ => None,
         };
         if let Some(sw) = switch {
@@ -2910,6 +2914,26 @@ mod tests {
         let (cr, sr, cp, sp, cy, sy) = ((roll / 2.0).cos(), (roll / 2.0).sin(), (pitch / 2.0).cos(), (pitch / 2.0).sin(),
             (yaw / 2.0).cos(), (yaw / 2.0).sin());
         [cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy]
+    }
+
+    /// The plant indexes rotor speeds by DShot line (plant.rs `step`), so line m's eRPM is rotor m's speed.
+    #[test]
+    fn erpm_line_m_is_rotor_m() {
+        let speeds = [500.0f64, 600.0, 700.0, 800.0];
+        let erpm = super::erpm_lines(speeds, 7);
+        for (m, w) in speeds.iter().enumerate() {
+            let (e, t) = erpm[m].expect("every line reports");
+            assert_eq!(t, 7);
+            let ratio = f64::from(e) / w;
+            let ratio0 = f64::from(erpm[0].unwrap().0) / speeds[0];
+            assert!((ratio / ratio0 - 1.0).abs() < 1e-3, "line {m}: erpm {e} for rotor speed {w} (ratio {ratio} vs {ratio0})");
+        }
+        // The negative control (one test, so no other test sees the flag): `--erpm-swap` breaks the invariant.
+        super::ERPM_SWAP.store(true, std::sync::atomic::Ordering::Relaxed);
+        let swapped = super::erpm_lines(speeds, 7);
+        super::ERPM_SWAP.store(false, std::sync::atomic::Ordering::Relaxed);
+        let r = |m: usize| f64::from(swapped[m].unwrap().0) / speeds[m];
+        assert!((r(1) / r(0) - 1.0).abs() > 0.1, "--erpm-swap must put another rotor's speed on line 1");
     }
 
     #[test]
