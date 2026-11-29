@@ -71,8 +71,9 @@ static ERPM_SWAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// The allocator the run flies: the card's (no map loaded) or MapAllocator (M4).
 enum SimAlloc {
     Card(CardAllocator),
-    /// The allocator and the board time of its first plateau input, us.
-    Map(MapAllocator, Option<u64>),
+    /// The allocator, the board time of its first plateau input (us), a copy fed without plateau inputs and (steps
+    /// with a plateau input, steps whose T_hi differs from the copy's bit for bit: amendment 2026-11-29, I-a).
+    Map(MapAllocator, Option<u64>, MapAllocator, [u64; 2]),
     /// Flown, shadow, (steps, max |level difference|, steps with different flags).
     Compare(CardAllocator, MapAllocator, (u64, u16, u64)),
 }
@@ -82,8 +83,9 @@ impl Drop for SimAlloc {
         if let SimAlloc::Compare(_, _, (n, dl, flags)) = self {
             println!("alloc_compare: steps {n} max_dlevel {dl} flag_mismatch_steps {flags}");
         }
-        if let SimAlloc::Map(a, first) = self {
-            println!("alloc_end: plateau_first_us {first:?} vbar {:.3} t_hi {:.3}", a.vbar(), a.t_hi());
+        if let SimAlloc::Map(a, first, _, [steps, diff]) = self {
+            println!("alloc_end: plateau_first_us {first:?} vbar {:.3} t_hi {:.3} plateau_steps {steps} t_hi_diff_steps {diff}",
+                a.vbar(), a.t_hi());
         }
     }
 }
@@ -92,7 +94,7 @@ impl Allocator for SimAlloc {
     fn allocate(&mut self, demand: &ThrustTorque) -> Allocation {
         match self {
             SimAlloc::Card(a) => a.allocate(demand),
-            SimAlloc::Map(a, _) => a.allocate(demand),
+            SimAlloc::Map(a, ..) => a.allocate(demand),
             SimAlloc::Compare(c, m, (n, dl, flags)) => {
                 let (x, y) = (c.allocate(demand), m.allocate(demand));
                 *n += 1;
@@ -111,12 +113,17 @@ impl Allocator for SimAlloc {
         }
         match self {
             SimAlloc::Card(a) => a.observe(&o),
-            SimAlloc::Map(a, first) => {
-                if first.is_none() && o.plateau.iter().any(Option::is_some) {
-                    *first = Some(o.t_us);
-                    println!("alloc_plateau: t_us {} lines {:?}", o.t_us, o.plateau);
+            SimAlloc::Map(a, first, shadow, [steps, diff]) => {
+                if o.plateau.iter().any(Option::is_some) {
+                    *steps += 1;
+                    if first.is_none() {
+                        *first = Some(o.t_us);
+                        println!("alloc_plateau: t_us {} lines {:?}", o.t_us, o.plateau);
+                    }
                 }
                 a.observe(&o);
+                shadow.observe(&MotorObs { plateau: [None; 4], ..o });
+                *diff += u64::from(a.t_hi().to_bits() != shadow.t_hi().to_bits());
             }
             SimAlloc::Compare(c, m, _) => {
                 c.observe(&o);
@@ -137,7 +144,7 @@ fn sim_alloc() -> SimAlloc {
             return SimAlloc::Compare(CardAllocator::new(), a, (0, 0, 0));
         }
         println!("alloc: MapAllocator on the card line (G7)");
-        return SimAlloc::Map(a, None);
+        return SimAlloc::Map(a, None, a, [0; 2]);
     }
     let Some(path) = LOAD_MAP.get() else {
         return SimAlloc::Card(CardAllocator::new());
@@ -148,7 +155,7 @@ fn sim_alloc() -> SimAlloc {
     let (a, text, warn) = fw_flight::alloc::select(MOT_MAP.get().copied().unwrap_or(0), start, &l);
     let (cov, top) = a.levels();
     println!("alloc: {}{text} (L_cov {cov:?}, L_top {top:?}, T_hi {:.3} N)", if warn { "WARNING " } else { "" }, a.t_hi());
-    SimAlloc::Map(a, None)
+    SimAlloc::Map(a, None, a, [0; 2])
 }
 /// `--mass-scale`, `--cog`, `--speed-scale`, `--top-speed`: the plant knobs (default = the card's plant).
 static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
