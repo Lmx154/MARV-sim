@@ -387,7 +387,7 @@ fn main() {
                     a,
                     t0[k].unwrap_or(f64::NAN),
                     t1[k].unwrap_or(f64::NAN),
-                    prior.0[k],
+                    prior.theta_rads_per_v[k],
                     p.wk[k]
                 );
             }
@@ -417,7 +417,7 @@ fn main() {
     for m in (0..4).map(Some).chain([None]) {
         let tag = m.map_or("all motors".to_string(), |m| format!("motor {m}"));
         println!("{tag}:");
-        println!("  card prior    {}", fmt_bands(&residuals(&pooled, m, |s| Some(s.volts * interp(&prior.0, s.level)))));
+        println!("  card prior    {}", fmt_bands(&residuals(&pooled, m, |s| Some(s.volts * interp(&prior.theta_rads_per_v, s.level)))));
         println!("  A  omega/V    {}", fmt_bands(&mk(0, m)));
         println!("  B  th0+th1(V) {}", fmt_bands(&mk(1, m)));
     }

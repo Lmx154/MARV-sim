@@ -503,10 +503,10 @@ fn parm_gains(log: &Log) -> Result<Option<Vec<(u64, Gains)>>, String> {
         let name = t.text(r, cn);
         let Some(i) = GAIN_NAMES.iter().position(|n| *n == name) else { continue };
         let v = t.f32(r, cv);
-        if !(Gains::MIN.0[i]..=Gains::MAX.0[i]).contains(&v) {
-            return Err(format!("PARM {name} = {v} at {} us is outside {} to {}", t.time(r), Gains::MIN.0[i], Gains::MAX.0[i]));
+        if !(Gains::MIN.values_any[i]..=Gains::MAX.values_any[i]).contains(&v) {
+            return Err(format!("PARM {name} = {v} at {} us is outside {} to {}", t.time(r), Gains::MIN.values_any[i], Gains::MAX.values_any[i]));
         }
-        g.0[i] = v;
+        g.values_any[i] = v;
         ev.push((t.time(r), g));
     }
     Ok(if ev.is_empty() { None } else { Some(ev) })

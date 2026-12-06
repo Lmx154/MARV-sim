@@ -150,10 +150,10 @@ fn gains_from_param_file(text: &str) -> Result<Gains, String> {
     for (name, number) in parse_param_file(text)? {
         let Some(i) = GAIN_NAMES.iter().position(|n| *n == name) else { continue };
         let v = number as f32;
-        if !v.is_finite() || !(Gains::MIN.0[i]..=Gains::MAX.0[i]).contains(&v) {
-            return Err(format!("{name}: {number} is outside {} to {}", Gains::MIN.0[i], Gains::MAX.0[i]));
+        if !v.is_finite() || !(Gains::MIN.values_any[i]..=Gains::MAX.values_any[i]).contains(&v) {
+            return Err(format!("{name}: {number} is outside {} to {}", Gains::MIN.values_any[i], Gains::MAX.values_any[i]));
         }
-        g.0[i] = v;
+        g.values_any[i] = v;
     }
     Ok(g)
 }
@@ -2320,8 +2320,8 @@ vh_ms {:.4} vz_ms {:.4}",
     }
     let gains_line = PARAM_GAINS.get().map(|g| {
         let d = Gains::of(&Tuning::DEFAULT);
-        let diff: Vec<String> = (0..GAIN_NAMES.len()).filter(|&i| g.0[i].to_bits() != d.0[i].to_bits())
-            .map(|i| format!("{} {} (default {})", GAIN_NAMES[i], g.0[i], d.0[i])).collect();
+        let diff: Vec<String> = (0..GAIN_NAMES.len()).filter(|&i| g.values_any[i].to_bits() != d.values_any[i].to_bits())
+            .map(|i| format!("{} {} (default {})", GAIN_NAMES[i], g.values_any[i], d.values_any[i])).collect();
         if diff.is_empty() { "gains         from --params: all 14 at the defaults".to_string() } else { format!("gains         from --params, differing from the defaults: {}", diff.join(", ")) }
     });
     let kept = keep || checks.iter().any(|c| !c.pass);
