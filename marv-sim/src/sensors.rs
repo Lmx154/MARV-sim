@@ -82,7 +82,7 @@ impl ImuModel {
         let sample = ImuSample {
             reading: ImuReading {
                 gyro_rads: gyro.map(|x| x as f32),
-                accel_ms2: accel.map(|x| x as f32),
+                accel_mps2: accel.map(|x| x as f32),
                 temperature_c: self.temperature_c,
             },
             t_us: truth.t_us,

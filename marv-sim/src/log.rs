@@ -154,7 +154,7 @@ impl Log {
     /// `inst` is 0 for IMU1 and 1 for IMU2. The values are exactly those the flight step was given.
     pub fn imu(&mut self, t_us: u64, inst: u8, r: &ImuReading) {
         let mut buf = [0u8; 128];
-        let n = dflog::encode_imu(&mut buf, t_us, inst, r.gyro_rads, r.accel_ms2, r.temperature_c);
+        let n = dflog::encode_imu(&mut buf, t_us, inst, r.gyro_rads, r.accel_mps2, r.temperature_c);
         self.append(&buf, n);
         self.counts.imu += 1;
     }

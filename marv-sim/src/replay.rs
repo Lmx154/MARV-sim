@@ -280,7 +280,7 @@ pub fn build_stream(log: &Log, opts: &StreamOpts) -> Result<Stream, String> {
         let f3 = |c: usize| [imu.f32(k, c), imu.f32(k, c + 1), imu.f32(k, c + 2)];
         rows.push(Row {
             t,
-            r: ImuReading { gyro_rads: f3(cgx), accel_ms2: f3(cax), temperature_c: imu.f32(k, ct) },
+            r: ImuReading { gyro_rads: f3(cgx), accel_mps2: f3(cax), temperature_c: imu.f32(k, ct) },
             armed,
         });
     }

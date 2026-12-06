@@ -3,7 +3,7 @@
 //! V * theta(L) by voltage band; then a pooled least-squares map over all logs, with the alternative model
 //! theta0 + theta1 * (V - 15) for comparison. Read-only: nothing is written.
 
-use fw_flight::motor_learn::{Inputs, KNOT_STEP, KNOTS, Learner, PlateauEvent, Prior, hat};
+use fw_flight::motor_learn::{HatWeight, Inputs, KNOT_STEP, KNOTS, Learner, PlateauEvent, Prior, hat};
 use marv_sim::replay::Log;
 use std::path::PathBuf;
 
@@ -82,7 +82,7 @@ fn run_log(path: &PathBuf, prior: Prior) -> Result<LogResult, String> {
     let c_q = [nav.col("Q1")?, nav.col("Q2")?, nav.col("Q3")?, nav.col("Q4")?];
 
     let kf_card = marv_card::K_F;
-    let mg = marv_card::MASS * fw_core::calib::GRAVITY_MSS;
+    let mg = marv_card::MASS * fw_core::calib::GRAVITY_MPS2;
     let mut l = Learner::new(prior, kf_card, mg);
     let (a0, b0) = {
         let (l0, l1) = (f32::from(marv_card::LEVEL_MIN), f32::from(marv_card::LEVEL_MAX));
@@ -158,10 +158,10 @@ fn run_log(path: &PathBuf, prior: Prior) -> Result<LogResult, String> {
         let inp = Inputs {
             t_us: t - t_first,
             cmd,
-            omega,
+            omega_rads: omega,
             omega_t_us: omega_t.map(|x| x.saturating_sub(t_first)),
             new_omega,
-            volts,
+            pack_v: volts,
             volts_valid,
             lifted,
             blind: false,
@@ -187,7 +187,7 @@ fn run_log(path: &PathBuf, prior: Prior) -> Result<LogResult, String> {
         mib,
         armed_s: armed_us as f64 * 1e-6,
         lifted_s: lifted_us as f64 * 1e-6,
-        kf_hat: l.kf_hat(),
+        kf_hat: l.kf_hat_n_per_rads2(),
         learner: l,
         samples,
         plateaus,
@@ -225,7 +225,7 @@ impl Pool {
         Pool { ata: vec![vec![0.0; 2 * KNOTS]; 2 * KNOTS], atb: vec![0.0; 2 * KNOTS], wk: [0.0; KNOTS] }
     }
     fn add(&mut self, s: &Sample) {
-        let (k, a) = hat(s.level);
+        let HatWeight { knot: k, weight_frac: a } = hat(s.level);
         let v = f64::from(s.volts);
         let phi = [(k, 1.0 - f64::from(a)), (k + 1, f64::from(a))];
         let mut cols = [(0usize, 0.0f64); 4];
@@ -335,20 +335,20 @@ fn main() {
         );
         if detail {
             for m in 0..4 {
-                let th = r.learner.theta(m);
-                let w = r.learner.weights(m);
+                let th = r.learner.theta_rads_per_v(m);
+                let w = r.learner.weights_count(m);
                 let kn: Vec<String> = (0..KNOTS)
                     .map(|k| format!("{}:{:.1}{}", k as u16 * KNOT_STEP, th[k], if r.learner.covered(m, k) { "*" } else { "" }))
                     .collect();
                 println!("   m{m} theta (*=covered W>=200, W max {:.0}): {}", w.iter().fold(0.0f32, |a, &b| a.max(b)), kn.join(" "));
-                let res = residuals(&r.samples, Some(m), |s| Some(s.volts * r.learner.theta_at(m, s.level)));
+                let res = residuals(&r.samples, Some(m), |s| Some(s.volts * r.learner.theta_at_rads_per_v(m, s.level)));
                 println!("   m{m} resid {}", fmt_bands(&res));
             }
             for (t, e, v) in r.plateaus.iter().take(8) {
-                println!("   plateau t={t:.1}s m{} level {} omega {:.0} pred {:.0} V {v:.2}", e.motor, e.level, e.omega, e.predicted);
+                println!("   plateau t={t:.1}s m{} level {} omega {:.0} pred {:.0} V {v:.2}", e.motor, e.level, e.omega_rads, e.predicted_rads);
             }
         }
-        let own = residuals(&r.samples, None, |s| Some(s.volts * r.learner.theta_at(usize::from(s.motor), s.level)));
+        let own = residuals(&r.samples, None, |s| Some(s.volts * r.learner.theta_at_rads_per_v(usize::from(s.motor), s.level)));
         println!("   resid {}", fmt_bands(&own));
         pooled.extend_from_slice(&r.samples);
         results.push((r.name.clone(), own, r.plateaus.len()));
@@ -397,7 +397,7 @@ fn main() {
     // Residuals of the models over the pooled samples.
     let mk = |model: u8, m: Option<usize>| {
         residuals(&pooled, m, |s| {
-            let (k, a) = hat(s.level);
+            let HatWeight { knot: k, weight_frac: a } = hat(s.level);
             let a = f64::from(a);
             let (ta, b) = &fitted[usize::from(s.motor)];
             let v = f64::from(s.volts);
@@ -424,7 +424,7 @@ fn main() {
 }
 
 fn interp(t: &[f32; KNOTS], level: u16) -> f32 {
-    let (k, a) = hat(level);
+    let HatWeight { knot: k, weight_frac: a } = hat(level);
     (1.0 - a) * t[k] + a * t[k + 1]
 }
 

@@ -825,7 +825,7 @@ fn pos_hold(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
         let u = [v0[0] / vn, v0[1] / vn];
         let p0 = [st[i0].truth_pos[0], st[i0].truth_pos[1]];
         let ilock = (i0..st.len()).find(|&i| locks[i].is_some());
-        let stop = (i0..st.len()).find(|&i| speed_h(&st[i]) < f64::from(tuning.pilot_hold_speed_ms));
+        let stop = (i0..st.len()).find(|&i| speed_h(&st[i]) < f64::from(tuning.pilot_hold_speed_mps));
         let end = us(r + 10.0);
         let tilt_truth = st[i0..].iter().take_while(|s| s.t_us < end).map(|s| tilt_deg(s.truth_q)).fold(0.0, f64::max);
         let tilt_cmd = st[i0..].iter().take_while(|s| s.t_us < end).filter(|s| s.mode == MODE_POSITION)
@@ -843,7 +843,7 @@ fn pos_hold(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
             None => "no lock".to_string(),
         };
         notes.push(format!("INFO pos brake release {r} s: speed reached {peak_speed:.3} m/s, speed at release {:.3} m/s; {line}; coasting to speed < {:.1} m/s {:.3} s, {:.3} m; peak tilt truth {tilt_truth:.2} deg setpoint {tilt_cmd:.2} deg, height dip {dip:.3} m below the target (rise {:.3} m) within 10 s",
-            vn, tuning.pilot_hold_speed_ms,
+            vn, tuning.pilot_hold_speed_mps,
             stop.map_or(f64::NAN, |i| secs(st[i].t_us) - r),
             stop.map_or(f64::NAN, |i| (st[i].truth_pos[0] - p0[0]).hypot(st[i].truth_pos[1] - p0[1])), -rise));
     }

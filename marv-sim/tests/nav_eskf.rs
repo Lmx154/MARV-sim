@@ -220,7 +220,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
             s.gps_fused_before_takeoff = e.stats().gps_pos_fused + e.stats().gps_resets;
         }
         let Some(&(_, tq, tv, tp)) = hist.iter().rev().find(|h| h.0 == nav.t_us) else { continue };
-        let qe = nav.attitude.map(f64::from);
+        let qe = nav.attitude_quat.map(f64::from);
         let step_s = IMU_PERIOD_US as f64 * 1e-6;
         if nav.valid.tilt {
             let (re, rt) = (rot(qe), rot(tq));
@@ -239,8 +239,8 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
             let off = ned_from_geo(&origin, o.lat_e7, o.lon_e7, o.alt_mm);
             let sig = e.sigmas();
             let pe = [f64::from(nav.position_m[0]) + off[0] - tp[0], f64::from(nav.position_m[1]) + off[1] - tp[1]];
-            let ve = [f64::from(nav.velocity_ms[0]) - tv[0], f64::from(nav.velocity_ms[1]) - tv[1]];
-            let out = (0..2).any(|i| pe[i].abs() > SIGMAS * f64::from(sig[6 + i]) || ve[i].abs() > SIGMAS * f64::from(sig[3 + i]));
+            let ve = [f64::from(nav.velocity_mps[0]) - tv[0], f64::from(nav.velocity_mps[1]) - tv[1]];
+            let out = (0..2).any(|i| pe[i].abs() > SIGMAS * f64::from(sig.pos_m[i]) || ve[i].abs() > SIGMAS * f64::from(sig.vel_mps[i]));
             s.ne_valid_s += step_s;
             s.ne_steps += 1;
             s.ne_out3 += u64::from(out);
@@ -249,7 +249,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
             let slow_e = slow.gnss.slow_m();
             let pe_slow = [pe[0] - slow_e[0], pe[1] - slow_e[1]];
             s.ne_out3_slow += u64::from(
-                (0..2).any(|i| pe_slow[i].abs() > SIGMAS * f64::from(sig[6 + i]) || ve[i].abs() > SIGMAS * f64::from(sig[3 + i])),
+                (0..2).any(|i| pe_slow[i].abs() > SIGMAS * f64::from(sig.pos_m[i]) || ve[i].abs() > SIGMAS * f64::from(sig.vel_mps[i])),
             );
             s.ne_pmax = s.ne_pmax.max(pe[0].hypot(pe[1]));
         }

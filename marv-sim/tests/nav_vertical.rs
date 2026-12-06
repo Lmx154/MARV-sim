@@ -56,7 +56,7 @@ fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flo
     let mut f = Flown { d_max: 0.0, v_3sigma: 0, judged: 0, bias_d: 0.0, bias_d_sigma: 0.0, identity_breaks: 0,
         perturbed_differs: 0 };
     let same = |a: &NavState, b: &NavState| {
-        a.attitude.map(f32::to_bits) == b.attitude.map(f32::to_bits)
+        a.attitude_quat.map(f32::to_bits) == b.attitude_quat.map(f32::to_bits)
             && a.rates_rads.map(f32::to_bits) == b.rates_rads.map(f32::to_bits)
             && (a.valid.tilt, a.valid.rates) == (b.valid.tilt, b.valid.rates)
     };
@@ -109,14 +109,14 @@ fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flo
             continue;
         }
         let ed = f64::from(nav.position_m[2]) - (truth.position_m[2] - d0);
-        let ev = f64::from(nav.velocity_ms[2]) - truth.velocity_ms[2];
-        let sigma_v = f64::from(nav.sigma.expect("sigmas").velocity_d_ms);
+        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_ms[2];
+        let sigma_v = f64::from(nav.sigma.expect("sigmas").velocity_d_mps);
         f.d_max = f.d_max.max(ed.abs());
         f.v_3sigma += u64::from(ev.abs() > SIGMAS * sigma_v);
         f.judged += 1;
     }
-    f.bias_d = mb.vert().bias_d();
-    f.bias_d_sigma = mb.vert().bias_d_sigma();
+    f.bias_d = mb.vert().bias_d_mps2();
+    f.bias_d_sigma = mb.vert().bias_d_sigma_mps2();
     f
 }
 
@@ -148,10 +148,10 @@ fn a3_a_constant_accelerometer_bias_is_estimated_and_a2_holds() {
     println!("a3: bD {} +/- {} m/s^2 (true {b}); D error max {:.3} m; vD > 3 sigma on {} of {}", f.bias_d,
         f.bias_d_sigma, f.d_max, f.v_3sigma, f.judged);
     assert!((f64::from(f.bias_d) - b).abs() <= SIGMAS * f64::from(f.bias_d_sigma), "bD did not converge");
-    assert!(f.bias_d_sigma < Tuning::DEFAULT.nav_p0_ba_ms2);
+    assert!(f.bias_d_sigma < Tuning::DEFAULT.nav_p0_ba_mps2);
     assert!(f.d_max <= D_LIMIT_M && f.v_3sigma == 0);
     // Negative control: bD frozen (ba_rw = 0, P0 = 0): a2 fails.
-    let frozen = Tuning { nav_ba_rw: 0.0, nav_p0_ba_ms2: 0.0, ..Tuning::DEFAULT };
+    let frozen = Tuning { nav_ba_rw_mps2_per_sqrt_s: 0.0, nav_p0_ba_mps2: 0.0, ..Tuning::DEFAULT };
     let g = fly(&card, &env, &frozen, 60.0, 0.0);
     println!("a3 negative control (bD frozen): bD {}; D error max {:.3} m; vD > 3 sigma on {} of {}", g.bias_d, g.d_max,
         g.v_3sigma, g.judged);

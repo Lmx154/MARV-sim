@@ -74,11 +74,12 @@ impl Replayed for EskfSteer<'static> {
         Some(*self.core().stats())
     }
     fn biases(&self) -> Option<([f32; 3], [f32; 3])> {
-        Some(self.core().biases())
+        let b = self.core().biases();
+        Some((b.bg_rads, b.ba_mps2))
     }
     fn extras(&self) -> Option<[f32; 9]> {
         let t = self.tracking();
-        Some([t.att_rad, t.vel_ms, t.pos_m, t.t_d_s, self.skipped() as f32, self.pushed() as f32, self.corrected() as f32, self.ring_dropped() as f32, self.core().stats().reinits as f32])
+        Some([t.att_rad, t.vel_mps, t.pos_m, t.t_d_s, self.skipped() as f32, self.pushed() as f32, self.corrected() as f32, self.ring_dropped() as f32, self.core().stats().reinits as f32])
     }
 }
 impl Replayed for Eskf {
@@ -86,7 +87,8 @@ impl Replayed for Eskf {
         Some(*self.stats())
     }
     fn biases(&self) -> Option<([f32; 3], [f32; 3])> {
-        Some(Eskf::biases(self))
+        let b = Eskf::biases(self);
+        Some((b.bg_rads, b.ba_mps2))
     }
     fn nki(&self) -> Vec<Nki> {
         self.events().copied().collect()
@@ -248,7 +250,7 @@ fn write_csv(path: &std::path::Path, stream: &Stream, nav: &[NavState], bias: &[
             continue;
         }
         let mut l = format!("{},{},{}", n.t_us, s.sensors.imu1.t_us, u8::from(s.armed));
-        for v in n.attitude.iter().chain(&n.rates_rads).chain(&n.velocity_ms).chain(&n.position_m) {
+        for v in n.attitude_quat.iter().chain(&n.rates_rads).chain(&n.velocity_mps).chain(&n.position_m) {
             let _ = write!(l, ",{v}");
         }
         for b in bits(&n.valid) {
@@ -256,7 +258,7 @@ fn write_csv(path: &std::path::Path, stream: &Stream, nav: &[NavState], bias: &[
         }
         match n.sigma {
             Some(g) => {
-                for v in [g.tilt_rad, g.heading_rad, g.velocity_ne_ms, g.velocity_d_ms, g.position_ne_m, g.position_d_m] {
+                for v in [g.tilt_rad, g.heading_rad, g.velocity_ne_mps, g.velocity_d_mps, g.position_ne_m, g.position_d_m] {
                     let _ = write!(l, ",{v}");
                 }
             }
@@ -558,14 +560,14 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
         let rates = [nav.f32(k, cgx), nav.f32(k, cgy), nav.f32(k, cgz)];
         let n_state = NavState {
             t_us: t,
-            attitude: [1.0, 0.0, 0.0, 0.0],
+            attitude_quat: [1.0, 0.0, 0.0, 0.0],
             rates_rads: rates,
-            velocity_ms: [0.0; 3],
+            velocity_mps: [0.0; 3],
             position_m: [0.0; 3],
             valid: Valid { tilt: true, rates: true, ..Valid::NONE },
             sigma: None,
         };
-        let sp = Setpoint::Rates { rates_rads: [0.0; 3], thrust_n: marv_card::MASS * fw_core::calib::GRAVITY_MSS };
+        let sp = Setpoint::Rates { rates_rads: [0.0; 3], thrust_n: marv_card::MASS * fw_core::calib::GRAVITY_MPS2 };
         let armed_before = k > 0 && mot.u8(k - 1, carm) != 0;
         if let (Some(ev), false) = (&gain_events, armed_before) {
             while next_ev < ev.len() && ev[next_ev].0 <= nav.time(k) {
@@ -752,7 +754,7 @@ fn run() -> Result<(), String> {
         let at = if steer { ArmedAt::Before } else { ArmedAt::After };
         let mut t_vd = tuning;
         if let Some(s) = args.vd_sigma {
-            t_vd.nav_gps_vd_sigma_ms = s;
+            t_vd.nav_gps_vd_sigma_mps = s;
         }
         rows.push(row("eskf2vd", at, Box::new(Eskf::with_gps_vd(&t_vd).expect("Tuning::DEFAULT is accepted"))));
     }
@@ -793,7 +795,7 @@ fn run() -> Result<(), String> {
             if a.t_us == 0 || b.t_us == 0 || !b.valid.tilt || !a.valid.tilt {
                 continue;
             }
-            let (da, db) = (down(&a.attitude), down(&b.attitude));
+            let (da, db) = (down(&a.attitude_quat), down(&b.attitude_quat));
             let dd = ((db[0] - da[0]).powi(2) + (db[1] - da[1]).powi(2) + (db[2] - da[2]).powi(2)).sqrt();
             let g = stream.steps[k].sensors.imu1.reading.gyro_rads;
             let dt = stream.steps[k].sensors.imu1.t_us.saturating_sub(stream.steps[k - 1].sensors.imu1.t_us).min(20_000) as f32 * 1e-6;
@@ -826,7 +828,7 @@ fn run() -> Result<(), String> {
             let mut w = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
             writeln!(w, "t_us,src,ok,inn,var").map_err(|e| e.to_string())?;
             for n in &r.nki {
-                writeln!(w, "{},{},{},{},{}", n.t_us, n.src, n.ok, n.inn, n.var).map_err(|e| e.to_string())?;
+                writeln!(w, "{},{},{},{},{}", n.t_us, n.src, n.ok, n.inn_meas, n.var_meas2).map_err(|e| e.to_string())?;
             }
             w.flush().map_err(|e| e.to_string())?;
             println!("wrote {}", path.display());
@@ -857,7 +859,7 @@ fn run() -> Result<(), String> {
                 .filter_map(|k| {
                     let t = nav_t.time(k);
                     let n = &r.nav[*idx.get(&t)?];
-                    Some((t, att_diff(n.attitude, quat(nav_t, k, cnq)).to_vec()))
+                    Some((t, att_diff(n.attitude_quat, quat(nav_t, k, cnq)).to_vec()))
                 })
                 .collect();
             print!(
@@ -878,7 +880,7 @@ fn run() -> Result<(), String> {
                 let n = &r.nav[*idx.get(&t)?];
                 let d = [
                     f64::from(n.position_m[2]) - f64::from(nkf.f32(k, cpn + 2)),
-                    f64::from(n.velocity_ms[2]) - f64::from(nkf.f32(k, cvn + 2)),
+                    f64::from(n.velocity_mps[2]) - f64::from(nkf.f32(k, cvn + 2)),
                 ];
                 d.iter().all(|x| x.is_finite()).then(|| (t, d.to_vec()))
             })
@@ -908,12 +910,12 @@ fn run() -> Result<(), String> {
                     return None;
                 };
                 let n = &r.nav[j];
-                let mut d = att_diff(n.attitude, quat(nkf, k, cq)).to_vec();
+                let mut d = att_diff(n.attitude_quat, quat(nkf, k, cq)).to_vec();
                 for c in 0..3 {
                     d.push(f64::from(n.position_m[c]) - f64::from(nkf.f32(k, cpn + c)));
                 }
                 for c in 0..3 {
-                    d.push(f64::from(n.velocity_ms[c]) - f64::from(nkf.f32(k, cvn + c)));
+                    d.push(f64::from(n.velocity_mps[c]) - f64::from(nkf.f32(k, cvn + c)));
                 }
                 d.iter().all(|x| x.is_finite()).then_some((t, d))
             })
@@ -953,7 +955,7 @@ fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> R
             let t = nav_t.time(k);
             let n = &r.nav[*idx.get(&t)?];
             let q = [nav_t.f32(k, cnq), nav_t.f32(k, cnq + 1), nav_t.f32(k, cnq + 2), nav_t.f32(k, cnq + 3)];
-            Some((t, att_diff(n.attitude, q).to_vec()))
+            Some((t, att_diff(n.attitude_quat, q).to_vec()))
         })
         .collect();
     let nkf1 = log.table("NKF1")?;
@@ -965,7 +967,7 @@ fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> R
             let n = &r.nav[*idx.get(&t)?];
             Some((t, vec![
                 f64::from(n.position_m[2]) - f64::from(nkf1.f32(k, cpn + 2)),
-                f64::from(n.velocity_ms[2]) - f64::from(nkf1.f32(k, cvn + 2)),
+                f64::from(n.velocity_mps[2]) - f64::from(nkf1.f32(k, cvn + 2)),
             ]))
         })
         .collect();

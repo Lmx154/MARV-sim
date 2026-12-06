@@ -442,11 +442,11 @@ impl Shadow {
         self.est.set_armed(self.armed);
         self.armed = out.armed;
         let r = &sensors.imu1.reading;
-        if !r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite()) {
+        if !r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite()) {
             return;
         }
         let nav: NavState = self.est.update(sensors);
-        let same = nav.attitude.map(f32::to_bits) == out.nav.attitude.map(f32::to_bits)
+        let same = nav.attitude_quat.map(f32::to_bits) == out.nav.attitude_quat.map(f32::to_bits)
             && nav.rates_rads.map(f32::to_bits) == out.nav.rates_rads.map(f32::to_bits)
             && nav.valid.tilt == out.nav.valid.tilt
             && nav.valid.rates == out.nav.valid.rates;
@@ -463,8 +463,8 @@ impl Shadow {
         let Some((t0, d0)) = self.init else { return };
         let ed = f64::from(nav.position_m[2]) - (truth.position_m[2] - d0);
         let ed_nd = ed + (drift_m - self.drift0);
-        let ev = f64::from(nav.velocity_ms[2]) - truth.velocity_ms[2];
-        let sigma_v = nav.sigma.map_or(f64::INFINITY, |s| f64::from(s.velocity_d_ms));
+        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_ms[2];
+        let sigma_v = nav.sigma.map_or(f64::INFINITY, |s| f64::from(s.velocity_d_mps));
         self.airborne |= !ground;
         if self.airborne && ground && !self.landed {
             self.td_us = Some(nav.t_us);
@@ -513,7 +513,7 @@ gated {} fused {} resets {} flags_lost {} identity_breaks {} d_max_pre_td {:.4} 
 d_max_nodrift {:.4} air_judged {} v_3sigma_air {} air_v3_first_s {:.3} air_v3_last_s {:.3} air_v3_ratio_max {:.2} \
 air_v3_within_2s {} air_v3_within_half_s {} liftoffs {} td_s {} d_td {} d_td_nodrift {} d_td2 {} d_td2_nodrift {} v_3sigma_pre_td_judged {}",
             self.init.map_or("none".to_string(), |(t, _)| format!("{:.3}", t as f64 * 1e-6)),
-            self.n, (self.d2 / n).sqrt(), self.d_max, (self.v2 / n).sqrt(), self.v_max, self.v_3sigma, v.bias_d(),
+            self.n, (self.d2 / n).sqrt(), self.d_max, (self.v2 / n).sqrt(), self.v_max, self.v_3sigma, v.bias_d_mps2(),
             v.rejected(), v.fused(), v.resets(), self.flags_lost, self.identity_breaks, self.pre_td.0, self.pre_td.1,
             self.pre_td.2, self.d_max_nodrift, self.air_n, self.air_v3, self.air_v3_since.0, self.air_v3_since.1,
             self.air_v3_ratio, self.air_v3_2s, self.air_v3_half_s, self.liftoffs,
@@ -643,7 +643,7 @@ impl Slot for EskfShadow {
         self.est.set_armed(self.armed);
         self.armed = out.armed;
         let r = &sensors.imu1.reading;
-        if !r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite()) {
+        if !r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite()) {
             return;
         }
         self.hist.push_back((truth.t_us, truth.attitude, truth.velocity_ms, truth.position_m, ground));
@@ -655,10 +655,10 @@ impl Slot for EskfShadow {
         self.last_t = Some(nav.t_us);
         let Some(&(_, q, v, p, h_ground)) = self.hist.iter().rev().find(|h| h.0 == nav.t_us) else { return };
         let dt = self.dt_s;
-        let qe = nav.attitude.map(f64::from);
+        let qe = nav.attitude_quat.map(f64::from);
         let sig = self.est.sigmas();
         if nav.valid.tilt {
-            let (e, m) = (tilt_err(qe, q), tilt_err(out.nav.attitude.map(f64::from), truth.attitude));
+            let (e, m) = (tilt_err(qe, q), tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude));
             self.t_n += 1;
             self.te2 += e * e;
             self.te_max = self.te_max.max(e);
@@ -680,9 +680,8 @@ impl Slot for EskfShadow {
         if nav.valid.position_ne {
             let off = self.est.origin().map_or([0.0; 3], |o| ned_from_geo(&self.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
             let pe = [f64::from(nav.position_m[0]) + off[0] - p[0], f64::from(nav.position_m[1]) + off[1] - p[1]];
-            let ve = [f64::from(nav.velocity_ms[0]) - v[0], f64::from(nav.velocity_ms[1]) - v[1]];
-            let s = |i: usize| f64::from(sig[i]);
-            let out3 = pe[0].abs() > 3.0 * s(6) || pe[1].abs() > 3.0 * s(7) || ve[0].abs() > 3.0 * s(3) || ve[1].abs() > 3.0 * s(4);
+            let ve = [f64::from(nav.velocity_mps[0]) - v[0], f64::from(nav.velocity_mps[1]) - v[1]];
+            let out3 = pe[0].abs() > 3.0 * f64::from(sig.pos_m[0]) || pe[1].abs() > 3.0 * f64::from(sig.pos_m[1]) || ve[0].abs() > 3.0 * f64::from(sig.vel_mps[0]) || ve[1].abs() > 3.0 * f64::from(sig.vel_mps[1]);
             let h = pe[0].hypot(pe[1]);
             self.ne_valid_s += dt;
             self.ne_out3_s += if out3 { dt } else { 0.0 };
@@ -700,19 +699,19 @@ impl Slot for EskfShadow {
             return;
         }
         let ed = f64::from(nav.position_m[2]) - (p[2] - d0);
-        let ev = f64::from(nav.velocity_ms[2]) - v[2];
+        let ev = f64::from(nav.velocity_mps[2]) - v[2];
         self.v_n += 1;
         self.d2 += ed * ed;
         self.d_max = self.d_max.max(ed.abs());
         self.d_max_nodrift = self.d_max_nodrift.max((ed + (drift_m - self.drift0)).abs());
         self.vd2 += ev * ev;
         self.vd_max = self.vd_max.max(ev.abs());
-        self.vd_3sigma += u64::from(ev.abs() > 3.0 * f64::from(sig[5]));
+        self.vd_3sigma += u64::from(ev.abs() > 3.0 * f64::from(sig.vel_mps[2]));
         self.airborne |= !h_ground;
         self.landed |= self.airborne && h_ground;
         if !self.landed {
             self.pre_td_n += 1;
-            self.pre_td_v3 += u64::from(ev.abs() > 3.0 * f64::from(sig[5]));
+            self.pre_td_v3 += u64::from(ev.abs() > 3.0 * f64::from(sig.vel_mps[2]));
         }
     }
 
@@ -752,7 +751,7 @@ struct Steering {
 impl Estimator for Steering {
     fn update(&mut self, sensors: &Sensors) -> NavState {
         let nav = self.eskf.update(sensors);
-        let bg = self.eskf.biases().0;
+        let bg = self.eskf.biases().bg_rads;
         let (m, _) = self.info.get();
         let big = bg.iter().fold(m, |a, b| a.max(b.abs()));
         self.info.set((big, self.eskf.stats().reinits));
@@ -821,7 +820,7 @@ impl Estimator for Mix3 {
             }
         }
         let nav = self.mix.update(sensors);
-        self.last_yaw = Some(yaw_of(nav.attitude.map(f64::from)) as f32);
+        self.last_yaw = Some(yaw_of(nav.attitude_quat.map(f64::from)) as f32);
         let steer = self.mix.steer();
         let core = steer.core();
         let mut i = self.info.borrow_mut();
@@ -833,7 +832,7 @@ impl Estimator for Mix3 {
         if steer.corrected() != i.corrected {
             i.corrected = steer.corrected();
             let tr = steer.tracking();
-            for (k, x) in [tr.att_rad, tr.vel_ms, tr.pos_m].into_iter().enumerate() {
+            for (k, x) in [tr.att_rad, tr.vel_mps, tr.pos_m].into_iter().enumerate() {
                 let x = f64::from(x);
                 let a = i.track[k];
                 i.track[k] = (a.0 + 1, a.1 + x * x, a.2.max(x));
@@ -847,7 +846,7 @@ impl Estimator for Mix3 {
         if i.align_t_us.is_none() && i.stats.yaw_aligns > 0 {
             i.align_t_us = Some(t);
         }
-        let bg = core.biases().0;
+        let bg = core.biases().bg_rads;
         for (k, b) in bg.iter().enumerate() {
             if b.abs() > i.bias_max {
                 i.bias_max = b.abs();
@@ -920,8 +919,8 @@ impl Steer {
         if let Some(x) = self.ext.as_mut() {
             x.steps += 1;
             let v = &out.nav.valid;
-            let tilt = v.tilt.then(|| tilt_err(out.nav.attitude.map(f64::from), truth.attitude));
-            let hdg = v.heading.then(|| wrap_pi(yaw_of(out.nav.attitude.map(f64::from)) - yaw_of(truth.attitude)).abs());
+            let tilt = v.tilt.then(|| tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude));
+            let hdg = v.heading.then(|| wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude)).abs());
             let ne = v.position_ne.then(|| {
                 let off = x.info.borrow().origin.map_or([0.0; 3], |o| ned_from_geo(&x.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
                 let pe = [f64::from(out.nav.position_m[0]) + off[0] - truth.position_m[0],
@@ -945,11 +944,11 @@ impl Steer {
             x.rows.push((out.t_us, tilt, hdg, ne, truth_tilt));
         }
         if out.nav.valid.tilt {
-            let e = tilt_err(out.nav.attitude.map(f64::from), truth.attitude);
+            let e = tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude);
             let t0 = *self.t0.get_or_insert(out.t_us);
             let k = usize::from(out.t_us >= t0 + 5_000_000);
             self.hist.push((out.t_us, e));
-            self.yaw_max = self.yaw_max.max(wrap_pi(yaw_of(out.nav.attitude.map(f64::from)) - yaw_of(truth.attitude)).abs());
+            self.yaw_max = self.yaw_max.max(wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude)).abs());
             let t = &mut self.tilt[k];
             *t = (t.0 + 1, t.1 + e * e, t.2.max(e));
         }
@@ -1063,7 +1062,7 @@ fn row_at(script: &[RcRow], t_us: u64) -> RcRow {
 /// What the verdict reads of one flight step.
 fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
     let (sp_q, sp_heading_rate) = match out.setpoint {
-        Setpoint::Attitude { attitude, heading_rate_rads, .. } => (attitude.map(f64::from), f64::from(heading_rate_rads)),
+        Setpoint::Attitude { attitude_quat, heading_rate_rads, .. } => (attitude_quat.map(f64::from), f64::from(heading_rate_rads)),
         _ => ([1.0, 0.0, 0.0, 0.0], 0.0),
     };
     // The same bits as the firmware's DMD record (step.rs, encode_step).
@@ -1082,22 +1081,22 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
         _ => [f64::NAN; 2],
     };
     let position_covered = out.nav.valid.covers(
-        &Setpoint::Position { position_m: [0.0; 3], velocity_ms: [0.0; 3], heading_rad: 0.0, heading_rate_rads: 0.0, accel_d_mss: 0.0, accel_ne_mss: [0.0; 2] }.requires());
-    let mut logged: Vec<f32> = [out.nav.attitude.as_slice(), &out.nav.rates_rads, &out.nav.velocity_ms, &out.nav.position_m].concat();
+        &Setpoint::Position { position_m: [0.0; 3], velocity_mps: [0.0; 3], heading_rad: 0.0, heading_rate_rads: 0.0, accel_d_mps2: 0.0, accel_ne_mps2: [0.0; 2] }.requires());
+    let mut logged: Vec<f32> = [out.nav.attitude_quat.as_slice(), &out.nav.rates_rads, &out.nav.velocity_mps, &out.nav.position_m].concat();
     match out.setpoint {
-        Setpoint::Attitude { attitude, heading_rate_rads, thrust_n } => {
-            logged.extend(attitude);
+        Setpoint::Attitude { attitude_quat, heading_rate_rads, thrust_n } => {
+            logged.extend(attitude_quat);
             logged.extend([heading_rate_rads, thrust_n]);
         }
-        Setpoint::Altitude { attitude, heading_rate_rads, down_m, velocity_d_ms } => {
-            logged.extend(attitude);
-            logged.extend([heading_rate_rads, down_m, velocity_d_ms]);
+        Setpoint::Altitude { attitude_quat, heading_rate_rads, down_m, velocity_d_mps } => {
+            logged.extend(attitude_quat);
+            logged.extend([heading_rate_rads, down_m, velocity_d_mps]);
         }
-        Setpoint::Position { position_m, velocity_ms, heading_rad, heading_rate_rads, .. } => {
+        Setpoint::Position { position_m, velocity_mps, heading_rad, heading_rate_rads, .. } => {
             logged.extend(position_m);
-            logged.extend(velocity_ms);
+            logged.extend(velocity_mps);
             logged.extend([heading_rad, heading_rate_rads]);
-            logged.extend(out.attitude_sp);
+            logged.extend(out.attitude_sp_quat);
         }
         _ => {}
     }
@@ -1110,7 +1109,7 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
         truth_q: truth.attitude,
         truth_rates: truth.rates_rads,
         truth_accel: truth.accel_ms2,
-        nav_q: out.nav.attitude.map(f64::from),
+        nav_q: out.nav.attitude_quat.map(f64::from),
         sp_q,
         sp_heading_rate,
         armed: out.armed,
@@ -1132,7 +1131,7 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
         nav_ne: [f64::from(out.nav.position_m[0]), f64::from(out.nav.position_m[1])],
         pos_target_ne,
         position_covered,
-        attitude_sp: out.attitude_sp.map(f64::from),
+        attitude_sp: out.attitude_sp_quat.map(f64::from),
     }
 }
 
@@ -1268,7 +1267,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             pinned.t_us = k * TICK_US;
             world.slow.tick(&pinned);
             if (k - 1).is_multiple_of(period) {
-                let sticks = Sticks { roll: row.roll, pitch: row.pitch, throttle: row.throttle, yaw: row.yaw };
+                let sticks = Sticks { roll_norm: row.roll, pitch_norm: row.pitch, throttle_norm: row.throttle, yaw_norm: row.yaw };
                 pending = Some(RcSample { sticks, arm: row.arm, switch6: row.mode, source, mission: row.mission,
                     t_us: pinned.t_us - TICK_US });
             }
@@ -1334,7 +1333,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             rx_newest = Some((row, phase_lost));
             if !lost && !scenario.receiver {
                 let given = row;
-                let sticks = Sticks { roll: given.roll, pitch: given.pitch, throttle: given.throttle, yaw: given.yaw };
+                let sticks = Sticks { roll_norm: given.roll, pitch_norm: given.pitch, throttle_norm: given.throttle, yaw_norm: given.yaw };
                 pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Crsf,
                     mission: given.mission, t_us: now + off });
                 trace.rc_us.push(now);
@@ -1344,7 +1343,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
         if scenario.receiver && k.is_multiple_of(RX_TICKS) && let Some((given, phase_lost)) = rx_newest {
             // The transmitter off: a lost phase, or a scripted `[rc] lost` window at this report's time.
             if !(phase_lost || scenario.rc_lost.iter().any(|&(from, to)| now >= from && now < to)) {
-                let sticks = Sticks { roll: given.roll, pitch: given.pitch, throttle: given.throttle, yaw: given.yaw };
+                let sticks = Sticks { roll_norm: given.roll, pitch_norm: given.pitch, throttle_norm: given.throttle, yaw_norm: given.yaw };
                 pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Receiver,
                     mission: given.mission, t_us: now + off });
                 trace.rc_us.push(now);
@@ -1453,7 +1452,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if truth.t_us >= bnext {
                 bnext = truth.t_us + 100_000;
                 let t_ms = (truth.t_us + off) / 1000;
-                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { volts: world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
+                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { pack_v: world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
                 let cell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
                 if cell != bcell || MSN.with(|m| m.borrow().batt.is_empty()) {
                     MSN.with(|m| m.borrow_mut().batt.push((truth.t_us, cell)));
@@ -1491,7 +1490,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 MSN.with(|m| m.borrow_mut().cmds.push((truth.t_us, name, r)));
             }
             barmed = out_f.armed;
-            let anchor = flight.sim_anchor();
+            let anchor = flight.sim_anchor().map(|a| (a.ne_m, a.braking_m));
             {
                 let (code, leg) = (flight.hands_off_state().code(), flight.leg_active());
                 if code == 3 {
@@ -1510,10 +1509,10 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.sim_clear_track_error();
             }
             ho.push(HoStep { state: flight.hands_off_state().code(), tf: flight.sim_track_fault(), hdg: out_f.nav.valid.heading, anchor,
-                x_m: fw_flight::hands_off::track_fault_m(flight.speed_xy_in_force()), vne: out_f.nav.valid.velocity_ne,
-                pne: out_f.nav.valid.position_ne, nav_v: [out_f.nav.velocity_ms[0], out_f.nav.velocity_ms[1]],
+                x_m: fw_flight::hands_off::track_fault_m(flight.speed_xy_in_force_mps()), vne: out_f.nav.valid.velocity_ne,
+                pne: out_f.nav.valid.position_ne, nav_v: [out_f.nav.velocity_mps[0], out_f.nav.velocity_mps[1]],
                 gated: GATED_STEP.swap(0, std::sync::atomic::Ordering::Relaxed),
-                coll_n: out_f.demand.map_or(f32::NAN, |d| d.thrust_n), hover: flight.sim_hover(),
+                coll_n: out_f.demand.map_or(f32::NAN, |d| d.thrust_n), hover: { let h = flight.sim_hover(); (h.weight_n, h.hover_n, h.hover_valid, h.blind_trim_n) },
                 crash: flight.crash_would_fire(), td: flight.sim_td(), leg: flight.leg_active() });
             let mut out = out_f;
             out.t_us -= off;
@@ -2229,13 +2228,13 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     }
     for (name, v) in TUNING_OVERRIDE.lock().unwrap().iter() {
         match name.as_str() {
-            "psc_posz_p" => tuning.psc_posz_p = *v,
-            "psc_velz_p" => tuning.psc_velz_p = *v,
+            "psc_posz_p" => tuning.psc_posz_p_per_s = *v,
+            "psc_velz_p" => tuning.psc_velz_p_per_s = *v,
             "nav_baro_sigma_m" => tuning.nav_baro_sigma_m = *v,
             "notch_harmonics" => tuning.notch_harmonics = *v as usize,
             "notch_min_hz" => tuning.notch_min_hz = *v,
             "notch_fade_hz" => tuning.notch_fade_hz = *v,
-            _ => tuning.psc_velz_i = *v,
+            _ => tuning.psc_velz_i_per_s2 = *v,
         }
     }
     let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_ms: wind };
