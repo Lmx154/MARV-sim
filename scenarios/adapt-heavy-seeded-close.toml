@@ -1,0 +1,88 @@
+# Adaptive thrust, the dead band: the heavy rig of adapt-heavy-seeded.toml seeded at 15.69 N (175 % of 8.963 N). The
+# default plant needs about 16.1 command N at this load (learned mean 16.09 N), +2.5 % from the seed, inside the 3 %
+# dead band (hover_ref IGNORE_FRAC): the disarm of arm 1 must adopt nothing, and arm 2 flies the same seed, so the
+# entry excursions are not compared. Saturation and the holds are judged as in the other adapt scenarios.
+# Run (from the repository root): target/release/marv-run --card marv-card/marv.toml --env env/default.toml --seed 1 \
+#   --scenario scenarios/adapt-heavy-seeded-close.toml --out <file.BIN> --estimator eskf2
+[scenario]
+name = "adapt-heavy-seeded-close"
+duration_s = 180.0                # upper bound; the phases end it
+
+[initial]
+contact = "ground"
+ground_roll_pitch_deg = [0.0, 0.0]
+yaw_deg = 0.0
+rotors = "stopped"
+settle_s = 0.08
+
+[plant]
+[[plant.item]]
+name = "lidar deck"
+mass_kg = 0.074
+position_frd_m = [0.0, 0.0, -0.09]   # PLACEHOLDER, as payload-heavy.toml
+
+[[plant.item]]
+name = "pi 5"
+mass_kg = 0.070
+position_frd_m = [0.0, 0.0, 0.07]    # PLACEHOLDER, as payload-heavy.toml
+
+[[plant.item]]
+name = "battery delta"
+mass_kg = 0.460
+position_frd_m = [0.0, 0.0, 0.02]    # PLACEHOLDER, as payload-heavy.toml
+
+[hover]
+ref_n = 15.69                     # 175 % of 8.963 N, in force from the first disarmed step; inside the dead band
+
+[pilot]                           # the test device; the numbers of takeoff-land.toml
+delay_s = 0.20
+stick_rate_per_s = 2.0
+ramp_stick_per_s = 0.125
+airborne_m = 0.05
+k_h = 0.8                         # 1/s
+k_v = 1.5                         # 1/s
+k_i = 0.3                         # 1/s^2
+accel_max_g = 0.10
+v_up_ms = 0.5
+v_dn_ms = 0.5
+xy_k = 1.0                        # 1/s
+xy_stick_max = 0.25               # 7.5 deg
+xy_ki = 0.25                      # 1/s^2
+stick_thrust_max_g = 2.0
+
+[rc]
+# Two arms. Arm 1: lift off in Angle, hop at 1 m (the pilot's throttle integral starts from its first lift-off, which
+# the reference in force changes: the hop lets it settle before the climb), climb to 3.5 m (the learning counts from 2 m
+# above the arming height), Altitude hands-off (stick centred) for 20 s, back to Angle, descend, land, disarm: the flight
+# code adopts the learned reference at the disarm and puts it in force at the next disarmed step. Arm 2: the same
+# lift-off, hop, climb and Altitude entry on the adopted reference; the run ends armed in the hold (no second disarm,
+# no second adoption).
+phase = [
+  { name = "ground",   after_s = 5.0, arm = false, throttle = "zero", mode = "low" },
+  { name = "idle",     after_s = 2.0, arm = true,  throttle = "zero" },
+  { name = "liftoff",  event = "airborne", timeout_s = 10.0, throttle = "ramp" },
+  { name = "hop",      after_s = 8.0, height_m = 1.0, xy = "hold" },
+  { name = "climb",    after_s = 12.0, height_m = 3.5, xy = "hold" },
+  { name = "settle",   after_s = 5.0, height_m = 3.5, xy = "hold" },
+  { name = "alt1",     after_s = 20.0, throttle = 0.5, mode = "middle", xy = "hold" },
+  { name = "descend",  event = "below", below_m = 1.0, timeout_s = 15.0, descend_ms = 0.5, mode = "low", xy = "hold" },
+  { name = "land",     event = "landed", timeout_s = 10.0, descend_ms = 0.3, xy = "hold" },
+  { name = "cut",      after_s = 3.0, throttle = "zero" },
+  { name = "disarm",   after_s = 3.0, arm = false, throttle = "zero" },
+  { name = "idle2",    after_s = 2.0, arm = true,  throttle = "zero" },
+  { name = "liftoff2", event = "airborne", timeout_s = 10.0, throttle = "ramp" },
+  { name = "hop2",     after_s = 8.0, height_m = 1.0, xy = "hold" },
+  { name = "climb2",   after_s = 12.0, height_m = 3.5, xy = "hold" },
+  { name = "settle2",  after_s = 5.0, height_m = 3.5, xy = "hold" },
+  { name = "alt2",     after_s = 20.0, throttle = 0.5, mode = "middle", xy = "hold" },
+]
+
+[verdict]
+check = "adapt"
+adoptions = 0                     # inside the dead band: no adoption (adoption time and reference not judged)
+entry_compare = false             # the same reference in both arms: no entry comparison
+adopt_bound_s = 0.01              # the adoption is made by the step that disarms (|adoption - first disarm|)
+max_ref_error_pct = 5.0           # |adopted - hover command| / hover command (arm 2 Altitude hold, steady, unsaturated)
+entry_window_s = 3.0              # the entry excursion: largest move of truth height over 3 s from the first Altitude step
+max_saturated_pct = 1.0           # allocator saturation (any bit) over airborne time
+max_height_error_m = 0.5          # |truth D - target D - its value at the entry| in the Altitude holds after the entry window

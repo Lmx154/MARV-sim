@@ -20,6 +20,7 @@ use fw_flight::step::{Flight, FlightInputs, ModeLog, StepOut, log_due, mode_code
 use fw_flight::tuning::{GAIN_NAMES, Gains, Tuning};
 use marv_card::{Card, Env};
 use marv_sim::log::Log;
+use marv_sim::payload::Payload;
 use marv_sim::pilot::{Ending, Pilot, PilotView};
 use marv_sim::rng::Rng;
 use marv_sim::scenario::{Air, Cell, Ground, MagFaultKind, Map, Point, RcRow, Rotors, Scenario, Spread};
@@ -164,6 +165,18 @@ fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flig
         if !flight.set_gains(*g) {
             return Err("--params: Flight::set_gains refused the gains".to_string());
         }
+    }
+    Ok(flight)
+}
+
+/// `[hover] ref_n`: the seed of the flight code's hover reference (source Seed, the other settings default), requested
+/// before the first step; the flight code puts it in force at its first disarmed step.
+fn apply_hover<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>, scenario: &Scenario) -> Result<Flight<E, C, A>, String> {
+    use fw_flight::hover_ref::{Settings, Source};
+    if let Some(r) = scenario.hover_ref_n
+        && !flight.set_hover_settings(Settings { ref_n: r as f32, source: Source::Seed, ..Settings::DEFAULT })
+    {
+        return Err(format!("hover.ref_n = {r}: Flight::set_hover_settings refused it"));
     }
     Ok(flight)
 }
@@ -352,9 +365,11 @@ fn hover_speed(card: &Card, env: &Env) -> Result<f64, String> {
 }
 
 /// The card the plant and the backend read at a spread point: k_F and the inertia tensor scaled, both motor time
-/// constants set to the lag; the cell's map shape and rotor drag. The flight code keeps the compiled card.
-fn plant_card(card: &Card, point: Option<Point>, map: &Map, air: &Air) -> Card {
+/// constants set to the lag; the cell's map shape and rotor drag; the scenario's payload (mass, inertia, rotor and IMU
+/// positions from the composed centre of mass). The flight code keeps the compiled card.
+fn plant_card(card: &Card, point: Option<Point>, map: &Map, air: &Air, payload: &Payload) -> Result<Card, String> {
     let mut c = card.clone();
+    payload.apply(&mut c)?;
     if let Some(p) = point {
         let prop = &mut c.propulsion;
         prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale);
@@ -370,7 +385,7 @@ fn plant_card(card: &Card, point: Option<Point>, map: &Map, air: &Air) -> Card {
     if let Some(d) = air.drag_rotor_linear {
         c.drag_rotor_linear.v = Some(d);
     }
-    c
+    Ok(c)
 }
 
 /// The shadow slot (decision-sim-seams 9): `MahonyBaro` fed the same sensors as the flight step and the gate's armed
@@ -1282,7 +1297,10 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 }
                 flight.set_last_radio_heartbeat_us((!flag(&NO_HEARTBEAT)).then_some(sensors.imu1.t_us));
                 TRUTH_YAW.store(yaw_of(pinned.attitude).to_bits(), std::sync::atomic::Ordering::Relaxed);
-                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), pinned.t_us), pack_v: None });
+                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), pinned.t_us) });
+                if let Some(a) = flight.take_hover_adoption() {
+                    trace.adoptions.push((pinned.t_us, a.old_n as f64, a.new_n as f64));
+                }
                 if flag(&X_INF) {
                     flight.sim_clear_track_error();
                 }
@@ -1474,7 +1492,10 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.set_command(StationCommand { command, link: if c.2 { CLink::Radio } else { CLink::Usb } });
                 cmd_now = Some(name);
             }
-            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us), pack_v: None });
+            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us) });
+            if let Some(a) = flight.take_hover_adoption() {
+                trace.adoptions.push((sensors_f.imu1.t_us, a.old_n as f64, a.new_n as f64));
+            }
             if let Some(name) = cmd_now {
                 use fw_flight::hands_off::CommandResult;
                 let r = match flight.take_command_result() {
@@ -2134,7 +2155,7 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
         }
         _ => scenario,
     };
-    let plant_card = plant_card(card, point, &map, &air);
+    let plant_card = plant_card(card, point, &map, &air, &scenario.payload)?;
     let mut plant = Plant::new(&plant_card, env)?;
     if !flag(&LINEAR_MOTOR) {
         plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
@@ -2156,7 +2177,7 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
     };
     let backend = NativeBackend::with_start(&plant_card, initial, scenario.start)?.with_settle(scenario.settle_s);
     // The cell's fixed IMU1 bias replaces the card's vector; IMU2 and the flight code are untouched.
-    let mut imu1_profile = card.imu1.clone();
+    let mut imu1_profile = plant_card.imu1.clone();
     if let Some(b) = ground.imu1_gyro_bias_rads {
         imu1_profile.gyro_bias.v = Some(b);
     }
@@ -2164,7 +2185,7 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
         imu1_profile.accel_bias.v = Some(b);
     }
     let imu1 = ImuModel::new("imu1", &imu1_profile, env, Rng::new(seed, STREAM_IMU1))?;
-    let imu2 = ImuModel::new("imu2", &card.imu2, env, Rng::new(seed, STREAM_IMU2))?;
+    let imu2 = ImuModel::new("imu2", &plant_card.imu2, env, Rng::new(seed, STREAM_IMU2))?;
     let slow = SlowSensors::new(card, env, scenario.gnss_rate_hz, seed)?
         .with_outputs(scenario.mag_expected, scenario.gnss_velocity, scenario.baro_motion);
     let slow = match scenario.gnss_latency_s {
@@ -2255,8 +2276,8 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     }
     let (ran, flight_steps, mut trace, ho) = match steer_cfg {
         None | Some(SteerCfg { est: EstKind::Mahony, .. }) => {
-            let flight = Flight::new(Mahony::new(&tuning), CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
-            let flight = apply_param_gains(flight)?;
+            let flight = Flight::new(Mahony::new(&tuning), CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Eskf3 }) => {
@@ -2270,8 +2291,8 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
             let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
             let est = Mix3 { mix, info: info3.clone(), inject, hold, last_yaw: None };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
-            let flight = apply_param_gains(flight)?;
+            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(cfg) => {
@@ -2281,19 +2302,22 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let aiding = if cfg.est == EstKind::Eskf1 { Aiding::Imu } else { Aiding::ImuBaro };
             let eskf = Eskf::with_aiding(&t, aiding).map_err(|e| format!("Eskf: {e:?}"))?;
             let est = Steering { eskf, info: info.clone() };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ), CardAllocator::new(), &tuning, handshake);
-            let flight = apply_param_gains(flight)?;
+            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
     };
 
-    trace.weight_n = card.mass.mass.v.unwrap_or(f64::NAN) * env.gravity.v.unwrap_or(f64::NAN);
+    trace.weight_n = plant_card.mass.mass.v.unwrap_or(f64::NAN) * env.gravity.v.unwrap_or(f64::NAN);
+    trace.thrust_scale = point.map_or(1.0, |p| p.kf_scale)
+        * scenario.thrust_gain.map_or(1.0, |(_, _, g0, g1)| if g0 == g1 { g0 } else { f64::NAN });
     if let Some(p) = &pilot {
         trace.phases = p.timeline().to_vec();
         // The nominal cell changes nothing of the card, the environment or the scenario's ground.
         let same = |set: Option<f64>, card: Option<f64>| set.is_none_or(|x| Some(x) == card);
         let same3 = |set: Option<[f64; 3]>, card: Option<[f64; 3]>| set.is_none_or(|x| Some(x) == card);
-        trace.nominal = point.is_none_or(|q| q.kf_scale == 1.0 && q.inertia_scale == 1.0 && q.lag_s.is_none())
+        trace.nominal = scenario.payload.is_empty()
+            && point.is_none_or(|q| q.kf_scale == 1.0 && q.inertia_scale == 1.0 && q.lag_s.is_none())
             && same(map.speed_at_level_min, card.propulsion.speed_at_level_min.v)
             && same(air.drag_rotor_linear, card.drag_rotor_linear.v)
             && same3(air.wind_ned_ms, env.wind_mean_ned.v)
@@ -2302,6 +2326,9 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             && ground.roll_pitch_deg.is_none_or(|rp| rp == [0.0, 0.0]);
     }
     let (checks, mut notes) = judge(&scenario.verdict, &trace);
+    for &(t_us, old_n, new_n) in &trace.adoptions {
+        notes.push(format!("HOVREF t_s {:.3} {:.3} -> {:.3} N adopted", t_us as f64 * 1e-6, old_n, new_n));
+    }
     if let Some(st) = &steer {
         // One note per backend touchdown (the verdict's touchdown is the first after its first rise through
         // airborne_m: verdict.rs takeoff_land, t_td; the INFO note names it): the truth state before the hold

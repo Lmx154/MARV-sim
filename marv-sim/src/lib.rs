@@ -7,6 +7,7 @@ pub mod backend;
 pub mod log;
 pub mod math;
 pub mod pack;
+pub mod payload;
 pub mod pilot;
 pub mod plant;
 pub mod replay;

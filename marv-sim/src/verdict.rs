@@ -80,6 +80,11 @@ pub struct Trace {
     /// The barometer model's drift when the flight code was given its first barometer sample, m (the filter's height
     /// is referenced to that sample; the altitude-hold check takes the drift since then out of the height error).
     pub baro_drift0_m: f64,
+    /// Every hover-reference adoption the flight code made at a disarm: (time us, old N, new N).
+    pub adoptions: Vec<(u64, f64, f64)>,
+    /// The plant's thrust per newton the flight code commands through the card's k_F: the spread point's kf_scale times a
+    /// constant `[scenario] thrust_gain` (NaN when the gain changes over the run).
+    pub thrust_scale: f64,
 }
 
 /// One `CHECK` line. `limit` carries its comparison, for example `<=1.5000`.
@@ -241,6 +246,7 @@ pub fn judge(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
         Verdict::AltHold { .. } => alt_hold(verdict, trace),
         Verdict::PosHold { .. } => pos_hold(verdict, trace),
         Verdict::TakeoffLand { .. } => takeoff_land(verdict, trace),
+        Verdict::Adapt { .. } => adapt(verdict, trace),
     }
 }
 
@@ -937,4 +943,146 @@ fn levels_check(name: &str, levels: Option<[u16; 4]>, ok: impl Fn([u16; 4]) -> b
 /// The first ESC tick after `after_us` at which all four plant levels are 0.
 fn first_stop(trace: &Trace, after_us: u64) -> Option<u64> {
     trace.esc.iter().find(|(t, l)| *t > after_us && *l == [0; 4]).map(|(t, _)| *t)
+}
+
+/// The steady part of arm 2's hold that gives the plant's hover command: |truth vD| below this, m/s.
+const HOVER_CMD_VD_MAX_MS: f64 = 0.3;
+
+/// The armed spans of a trace: (first armed step, first disarmed step after it, or `None` when the run ends armed).
+fn armed_spans(trace: &Trace) -> Vec<(u64, Option<u64>)> {
+    let mut spans: Vec<(u64, Option<u64>)> = Vec::new();
+    let mut was = false;
+    for s in &trace.steps {
+        if s.armed && !was {
+            spans.push((s.t_us, None));
+        } else if !s.armed && was
+            && let Some(last) = spans.last_mut()
+        {
+            last.1 = Some(s.t_us);
+        }
+        was = s.armed;
+    }
+    spans
+}
+
+/// Adaptive thrust over a two-arm flight: the hover reference the flight code learns in arm 1 is adopted at its disarm
+/// and flies arm 2. The adopted reference is judged against the plant's hover command: the mean demanded collective in
+/// arm 2's Altitude hold after the entry window, over steps with |truth vD| < 0.3 m/s and no saturation bit (a window
+/// apart from arm 1's learning; m g over the k_F scale is reported, not judged). With no adoption expected, the adoption
+/// time and reference are not judged. The entry excursion of an arm is the largest move of truth height, either way, from its value at the arm's
+/// first Altitude step, over `entry_window_s` (a reference below the weight sinks, above it climbs). The holds are the
+/// Altitude steps of each arm after its entry window, judged on truth D - target D less its value at the entry step: the
+/// target is in the estimate's frame, which the barometer model's drift has moved from the truth by then (reported raw,
+/// not judged). Airborne is armed and off the ground.
+pub fn adapt(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
+    let Verdict::Adapt { adoptions, entry_compare, adopt_bound_s, max_ref_error_pct, entry_window_s, max_saturated_pct,
+        max_height_error_m } = *verdict else { unreachable!() };
+    let spans = armed_spans(trace);
+    let true_n = trace.weight_n / trace.thrust_scale;
+    let first = trace.adoptions.first().copied();
+    let t_disarm1 = spans.first().and_then(|s| s.1);
+    let adopt_delay = match (first, t_disarm1) {
+        (Some((t, _, _)), Some(d)) => (t as f64 - d as f64) * 1e-6,
+        _ => f64::NAN,
+    };
+    let window_us = us(entry_window_s);
+
+    // Per arm: its first Altitude step, the excursion (drop, rise) over the entry window, the hold error after it.
+    #[derive(Clone, Copy)]
+    struct Arm {
+        entry_us: Option<u64>,
+        drop_m: f64,
+        rise_m: f64,
+        hold_error_m: f64,
+        hold_raw_m: f64,
+        hold_s: f64,
+    }
+    let none = Arm { entry_us: None, drop_m: f64::NAN, rise_m: f64::NAN, hold_error_m: f64::NAN, hold_raw_m: f64::NAN, hold_s: 0.0 };
+    let arm = |span: Option<&(u64, Option<u64>)>| -> Arm {
+        let Some(&(a, b)) = span else { return none };
+        let inside = move |s: &&Sample| s.t_us >= a && b.is_none_or(|b| s.t_us < b);
+        let entry = trace.steps.iter().filter(inside).find(|s| s.mode == MODE_ALTITUDE);
+        let Some(e) = entry else { return none };
+        let (t0, d0, gap0) = (e.t_us, e.truth_pos[2], e.truth_pos[2] - e.target_d);
+        let win = || trace.steps.iter().filter(inside).filter(move |s| s.t_us >= t0 && s.t_us < t0 + window_us);
+        let held = || trace.steps.iter().filter(inside).filter(move |s| s.t_us >= t0 + window_us && s.mode == MODE_ALTITUDE);
+        Arm {
+            entry_us: Some(t0),
+            drop_m: largest(win().map(|s| s.truth_pos[2] - d0)),
+            rise_m: largest(win().map(|s| d0 - s.truth_pos[2])),
+            hold_error_m: largest(held().map(|s| (s.truth_pos[2] - s.target_d - gap0).abs())),
+            hold_raw_m: largest(held().map(|s| (s.truth_pos[2] - s.target_d).abs())),
+            hold_s: held().count() as f64 * STEP_US * 1e-6,
+        }
+    };
+    let (arm1, arm2) = (arm(spans.first()), arm(spans.get(1)));
+    let excursion = |a: &Arm| largest([a.drop_m, a.rise_m].into_iter());
+    let (x1, x2) = (excursion(&arm1), excursion(&arm2));
+    // The plant's hover command: arm 2's steady, unsaturated Altitude hold after its entry window.
+    let hover_cmd = match (arm2.entry_us, spans.get(1)) {
+        (Some(t0), Some(&(_, b))) => mean(trace.steps.iter()
+            .filter(|s| s.t_us >= t0 + window_us && b.is_none_or(|b| s.t_us < b) && s.mode == MODE_ALTITUDE)
+            .filter(|s| s.truth_vel[2].abs() < HOVER_CMD_VD_MAX_MS && s.flags == Some(0))
+            .map(|s| s.thrust_n)),
+        _ => f64::NAN,
+    };
+    let error_pct = first.map_or(f64::NAN, |(_, _, new)| 100.0 * (new - hover_cmd).abs() / hover_cmd);
+
+    let airborne: Vec<&Sample> = trace.steps.iter().filter(|s| s.armed && !s.on_ground).collect();
+    let share = |bits: u8| {
+        100.0 * airborne.iter().filter(|s| s.flags.is_some_and(|f| f & bits != 0)).count() as f64 / airborne.len() as f64
+    };
+    let saturated_pct = share(0x1f);
+
+    let mut checks = vec![Check {
+        name: "adapt_adoptions".into(),
+        measured: trace.adoptions.len().to_string(),
+        limit: format!("={adoptions}"),
+        pass: trace.adoptions.len() == adoptions,
+    }];
+    if adoptions > 0 {
+        checks.push(at_most("adapt_adoption_from_first_disarm_s", adopt_delay.abs(), adopt_bound_s));
+        checks.push(at_most("adapt_ref_error_pct", error_pct, max_ref_error_pct));
+    }
+    if entry_compare {
+        checks.push(Check {
+            name: "adapt_entry_excursion_arm2_m".into(),
+            measured: format!("{x2:.4}"),
+            limit: format!("<{x1:.4}"),
+            pass: x2 < x1,
+        });
+    }
+    checks.push(at_most("adapt_saturated_pct", saturated_pct, max_saturated_pct));
+    checks.push(at_most("adapt_hold_height_error_m", largest([arm1.hold_error_m, arm2.hold_error_m].into_iter()),
+        max_height_error_m));
+
+    let at = |t: Option<u64>| t.map_or(f64::NAN, secs);
+    let mut notes = vec![format!(
+        "INFO adapt hover command (arm 2 hold) {hover_cmd:.4} N; true weight in command N {true_n:.4} (plant m g {:.4} N / thrust scale {:.4}, not judged); arms: {}",
+        trace.weight_n,
+        trace.thrust_scale,
+        spans.iter().map(|(a, b)| format!("{:.3}..{:.3} s", secs(*a), at(*b))).collect::<Vec<_>>().join(", ")
+    )];
+    for &(t, old, new) in &trace.adoptions {
+        notes.push(format!(
+            "INFO adapt adoption at {:.4} s: {old:.4} -> {new:.4} N ({:+.2} % of the hover command, {:+.2} % of m g / k_F scale, {:+.2} % step)",
+            secs(t), 100.0 * (new / hover_cmd - 1.0), 100.0 * (new / true_n - 1.0), 100.0 * (new / old - 1.0)));
+    }
+    for (k, a) in [&arm1, &arm2].into_iter().enumerate() {
+        notes.push(format!(
+            "INFO adapt arm {}: Altitude from {:.4} s; over {entry_window_s} s drop {:.4} m, rise {:.4} m; hold {:.1} s after the window, |truth D - target D - its entry value| up to {:.4} m, raw |truth D - target D| up to {:.4} m (not judged)",
+            k + 1, at(a.entry_us), a.drop_m, a.rise_m, a.hold_s, a.hold_error_m, a.hold_raw_m));
+        // The demanded collective over the true weight in the hold (what the learner averages, gated).
+        if let Some(t0) = a.entry_us {
+            let span = spans[k];
+            let ratio = mean(trace.steps.iter()
+                .filter(|s| s.t_us >= t0 + window_us && span.1.is_none_or(|b| s.t_us < b) && s.mode == MODE_ALTITUDE)
+                .map(|s| s.thrust_n / true_n));
+            notes.push(format!("INFO adapt arm {} mean demanded thrust over true weight in the hold {ratio:.4} (not judged)", k + 1));
+        }
+    }
+    notes.push(format!(
+        "INFO adapt airborne {:.1} s; saturated share by bit: roll {:.3} %, pitch {:.3} %, yaw {:.3} %, thrust low {:.3} %, thrust high {:.3} %",
+        airborne.len() as f64 * STEP_US * 1e-6, share(1), share(2), share(4), share(8), share(16)));
+    (checks, notes)
 }

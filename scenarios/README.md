@@ -10,6 +10,7 @@ and seeds). Format: [scenarios](../docs/scenarios.md); how grids run: [campaigns
 | `hover.toml`, `steps.toml`, `stick-sign.toml`, `rc-loss.toml`, `alt-hold.toml`, `takeoff-land.toml` | The basic scenarios |
 | `pos-hold*.toml` | Position-hold variants with wind |
 | `spread.toml` | The basic scenarios at five plant points |
+| `adapt-light.toml`, `adapt-heavy-seeded.toml`, `adapt-heavy-seeded-close.toml`, `adapt-props.toml` | Adaptive thrust: two arms, the hover reference learned in arm 1 and flown in arm 2 (`--estimator eskf2`) |
 | `takeoff-land-matrix.toml` | `takeoff-land` over 5 points x 2 maps x 3 air x 3 ground x 3 seeds = 270 cells |
 | `fault/` | Diagnostic runs with injected GNSS, compass, latency and yaw faults |
 | `headmon/` | Heading-monitor runs with an injected filter yaw error |

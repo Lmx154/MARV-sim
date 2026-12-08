@@ -2,6 +2,7 @@
 
 use crate::backend::Start;
 use crate::math::{Quat, quat_mul};
+use crate::payload::Payload;
 use fw_core::rc::Switch3;
 use marv_card::{Card, Env, Range};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,11 @@ pub struct Scenario {
     /// on, the wind the plant sees is the mean wind plus this delta (m/s), summed over every step whose time has come.
     pub wind_steps: Vec<(u64, [f64; 3])>,
     pub disturbances: Vec<Disturbance>,
+    /// `[plant]` (plant only; the flight code keeps the compiled card): items, a mass scale and a centre-of-mass shift.
+    pub payload: Payload,
+    /// `[hover] ref_n` (N): the seed of the flight code's hover reference (`Flight::set_hover_settings`, source Seed, the
+    /// other settings default), given before the first step; `None` keeps the default reference.
+    pub hover_ref_n: Option<f64>,
     pub verdict: Verdict,
 }
 
@@ -358,6 +364,20 @@ pub enum Verdict {
         stop_bound_s: f64,
         hover_trim_tolerance: f64,
     },
+    /// Adaptive thrust (the hover reference learned in arm 1, adopted at its disarm, in force in arm 2): the adoption
+    /// count, the adoption's time after the first disarm and the adopted reference against the plant's hover command in
+    /// arm 2 (both only when adoptions are expected), the Altitude-entry excursion of arm 2 against arm 1 (unless
+    /// `entry_compare = false`), the saturated share of airborne time and the height error in the Altitude holds after
+    /// the entry window.
+    Adapt {
+        adoptions: usize,
+        entry_compare: bool,
+        adopt_bound_s: f64,
+        max_ref_error_pct: f64,
+        entry_window_s: f64,
+        max_saturated_pct: f64,
+        max_height_error_m: f64,
+    },
 }
 
 /// One plant point of the spread (decision first-pair 8e). The flight code keeps the compiled card.
@@ -430,7 +450,7 @@ fn table<'a>(root: &'a Table, name: &str, allowed: &[&str]) -> Result<&'a Table,
     Ok(t)
 }
 
-fn known_keys(t: &Table, name: &str, allowed: &[&str]) -> Result<(), String> {
+pub(crate) fn known_keys(t: &Table, name: &str, allowed: &[&str]) -> Result<(), String> {
     for key in t.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("{name}.{key}: unknown key"));
@@ -440,7 +460,7 @@ fn known_keys(t: &Table, name: &str, allowed: &[&str]) -> Result<(), String> {
 }
 
 /// The rows of an array of tables, each checked for unknown keys. A missing key gives an empty list.
-fn rows<'a>(t: &'a Table, name: &str, key: &str, allowed: &[&str]) -> Result<Vec<&'a Table>, String> {
+pub(crate) fn rows<'a>(t: &'a Table, name: &str, key: &str, allowed: &[&str]) -> Result<Vec<&'a Table>, String> {
     let Some(v) = t.get(key) else { return Ok(Vec::new()) };
     let label = if name.is_empty() { key.to_string() } else { format!("{name}.{key}") };
     let bad = || format!("{label}: must be a list of tables");
@@ -646,7 +666,9 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             "max_speed_h_ms", "max_nav_gap_deg",
             "max_td_vz_ms", "max_td_vh_ms", "max_td_tilt_deg", "max_td_rate_dps", "idle_after_s", "stop_bound_s",
             "hover_trim_tolerance"],
-        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\" or \"takeoff_land\""
+        "adapt" => &["adoptions", "entry_compare", "adopt_bound_s", "max_ref_error_pct", "entry_window_s", "max_saturated_pct",
+            "max_height_error_m"],
+        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\" or \"adapt\""
             .to_string()),
     };
     known_keys(v, "verdict", &[&["check"], keys].concat())?;
@@ -747,6 +769,24 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             stop_bound_s: f("stop_bound_s")?,
             hover_trim_tolerance: f("hover_trim_tolerance")?,
         },
+        "adapt" => Verdict::Adapt {
+            adoptions: match f("adoptions")? {
+                n if n >= 0.0 && n.fract() == 0.0 && n <= 1e6 => n as usize,
+                _ => return Err("verdict.adoptions: must be a whole number >= 0".to_string()),
+            },
+            entry_compare: match v.get("entry_compare") {
+                None => true,
+                Some(b) => b.as_bool().ok_or("verdict.entry_compare: must be true or false")?,
+            },
+            adopt_bound_s: f("adopt_bound_s")?,
+            max_ref_error_pct: f("max_ref_error_pct")?,
+            entry_window_s: match f("entry_window_s")? {
+                w if w > 0.0 => w,
+                _ => return Err("verdict.entry_window_s: must be > 0".to_string()),
+            },
+            max_saturated_pct: f("max_saturated_pct")?,
+            max_height_error_m: f("max_height_error_m")?,
+        },
         _ => Verdict::RcLoss {
             on_high_s: f("on_high_s")?,
             low_s: f("low_s")?,
@@ -801,11 +841,11 @@ fn get<'a>(t: &'a Table, table: &str, key: &str) -> Result<&'a Value, String> {
     t.get(key).ok_or_else(|| format!("{table}.{key}: missing"))
 }
 
-fn scalar(t: &Table, table: &str, key: &str) -> Result<f64, String> {
+pub(crate) fn scalar(t: &Table, table: &str, key: &str) -> Result<f64, String> {
     number(get(t, table, key)?).ok_or_else(|| format!("{table}.{key}: must be a number"))
 }
 
-fn vec3(t: &Table, table: &str, key: &str) -> Result<[f64; 3], String> {
+pub(crate) fn vec3(t: &Table, table: &str, key: &str) -> Result<[f64; 3], String> {
     let bad = || format!("{table}.{key}: must be three numbers");
     let a = get(t, table, key)?.as_array().ok_or_else(bad)?;
     if a.len() != 3 {
@@ -839,7 +879,7 @@ impl Scenario {
     pub fn parse(text: &str) -> Result<Scenario, String> {
         let root: Table = text.parse().map_err(|e: toml::de::Error| format!("toml: {}", e.to_string().trim_end()))?;
         for key in root.keys() {
-            if !["scenario", "initial", "pilot", "rc", "disturbance", "verdict"].contains(&key.as_str()) {
+            if !["scenario", "initial", "pilot", "rc", "disturbance", "plant", "hover", "verdict"].contains(&key.as_str()) {
                 return Err(format!("{key}: unknown table"));
             }
         }
@@ -1235,6 +1275,23 @@ impl Scenario {
             gnss_latency_s,
             wind_steps,
             disturbances,
+            payload: match root.get("plant") {
+                None => Payload::default(),
+                Some(Value::Table(t)) => Payload::from_table(t)?,
+                Some(_) => return Err("plant: must be a table".to_string()),
+            },
+            hover_ref_n: match root.get("hover") {
+                None => None,
+                Some(Value::Table(t)) => {
+                    known_keys(t, "hover", &["ref_n"])?;
+                    let r = optional_scalar(t, "hover", "ref_n")?;
+                    if r.is_some_and(|r| r <= 0.0) {
+                        return Err("hover.ref_n: must be > 0".to_string());
+                    }
+                    r
+                }
+                Some(_) => return Err("hover: must be a table".to_string()),
+            },
             verdict: verdict(&root)?,
         })
     }
@@ -1314,11 +1371,11 @@ fn outside(key: &str, unit: &str, x: f64, v: Option<f64>, range: &Option<Range>)
         .then(|| format!("{key} = {x} {unit} is outside its card range [{lo}, {hi}] {unit}"))
 }
 
-fn optional_scalar(t: &Table, table: &str, key: &str) -> Result<Option<f64>, String> {
+pub(crate) fn optional_scalar(t: &Table, table: &str, key: &str) -> Result<Option<f64>, String> {
     if t.contains_key(key) { scalar(t, table, key).map(Some) } else { Ok(None) }
 }
 
-fn optional_vec3(t: &Table, table: &str, key: &str) -> Result<Option<[f64; 3]>, String> {
+pub(crate) fn optional_vec3(t: &Table, table: &str, key: &str) -> Result<Option<[f64; 3]>, String> {
     if t.contains_key(key) { vec3(t, table, key).map(Some) } else { Ok(None) }
 }
 

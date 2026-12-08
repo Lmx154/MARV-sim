@@ -537,9 +537,9 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
     let mut next_ev = 0usize;
     let poles = 14.0f32; // MOT_POLES default (step.rs NOTCH_POLES_DEFAULT)
     let sat = Saturation { roll: false, pitch: false, yaw: false, thrust_low: false, thrust_high: false };
-    let mut off = CascadedPid::new(&tuning, args.notch_fs);
-    let mut on = CascadedPid::new(&tuning, args.notch_fs);
-    let mut ctl = CascadedPid::new(&tuning, args.notch_fs);
+    let mut off = CascadedPid::new(&tuning, args.notch_fs, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+    let mut on = CascadedPid::new(&tuning, args.notch_fs, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+    let mut ctl = CascadedPid::new(&tuning, args.notch_fs, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
     let n = nav.rows();
     let (mut p_off, mut p_on, mut p_ctl) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut f1_used = Vec::with_capacity(n);

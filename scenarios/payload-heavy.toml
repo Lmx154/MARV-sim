@@ -1,0 +1,50 @@
+# The owner's heavier rig, plant only: the firmware still flies the compiled card (0.914 kg). Hover 10 s, no
+# disturbance, judged as hover.toml; the payload is the disturbance (a centre of mass off the rotors' centroid and a
+# heavier vehicle).
+# Every position below is a PLACEHOLDER until measured (FRD from the card's centre of mass: x forward, y right, z down).
+# Mass arithmetic: new rig 1.518 kg - card 0.914 kg = 0.604 kg to add; lidar deck 0.074 + Pi 5 0.070 = 0.144 kg;
+# the rest, 0.604 - 0.144 = 0.460 kg, is the battery delta (the new 5000 mAh pack is 0.502 kg, the old one is
+# 0.042 kg lighter than that in this arithmetic).
+[scenario]
+name = "payload-heavy"
+duration_s = 10.0
+
+[initial]
+position_ned_m = [0.0, 0.0, 0.0]
+velocity_ned_ms = [0.0, 0.0, 0.0]
+roll_pitch_yaw_deg = [0.0, 0.0, 0.0]
+rates_rads = [0.0, 0.0, 0.0]
+rotors = "hover"
+
+[plant]
+[[plant.item]]
+name = "lidar deck"
+mass_kg = 0.074
+position_frd_m = [0.0, 0.0, -0.09]   # PLACEHOLDER: high above the centre of mass
+
+[[plant.item]]
+name = "pi 5"
+mass_kg = 0.070
+position_frd_m = [0.0, 0.0, 0.07]    # PLACEHOLDER: in the basket
+
+[[plant.item]]
+name = "battery delta"
+mass_kg = 0.460
+position_frd_m = [0.0, 0.0, 0.02]    # PLACEHOLDER: near the centre of mass
+
+[rc]
+script = [
+  { t_s = 0.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.0, arm = false },
+  { t_s = 0.020, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.0, arm = true },
+  { t_s = 0.040, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.5, arm = true },
+]
+
+[verdict]
+check = "hover"
+from_s = 2.0
+disturbance_s = 5.0
+settle_from_s = 8.0
+max_tilt_deg = 1.5
+max_nav_gap_deg = 1.0
+max_heading_change_deg = 5.0
+max_peak_tilt_deg = 6.0
