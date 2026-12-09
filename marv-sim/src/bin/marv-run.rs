@@ -2317,6 +2317,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     trace.rate_imax_nm = in_force.atc_rat_imax_nm.map(f64::from);
     trace.angle_p_per_s = f64::from(in_force.atc_ang_rp_p_per_s);
     trace.angle_max_rad = f64::from(in_force.angle_max_rad);
+    trace.battery_end_us = scenario.battery.0.last().map_or(0, |r| r.0);
     if let Some(p) = &pilot {
         trace.phases = p.timeline().to_vec();
         // The nominal cell changes nothing of the card, the environment or the scenario's ground.

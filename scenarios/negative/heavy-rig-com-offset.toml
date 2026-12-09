@@ -1,6 +1,10 @@
 # Negative control for the heavy-rig gate (must FAIL): heavy-rig.toml with the pack slid 40 mm to the right (a
-# slipped strap). Roll torque of the shift alone: 0.460 kg x 9.807 x 0.035 m = 0.158 N.m, above half the roll
-# integrator limit (0.5 x ATC_RAT_IMAX roll 0.273 = 0.137 N.m): hover_roll_integrator_fraction must fail.
+# slipped strap, 35 mm more than heavy-rig.toml). Physical roll torque of the shift: 0.460 kg x 9.807 x 0.035 m =
+# 0.158 N.m, 0.187 N.m with heavy-rig.toml's own offsets (0.460 x 0.040 + 0.070 x 0.010 kg.m x 9.807). At the end of the sag the rate-loop integrator holds about
+# 1.86 x the physical torque (heavy-rig.toml: 0.0546 N.m held for 0.0294 N.m; the sagged pack's top-end curve gives less
+# torque per commanded N.m: 22.46 N commanded for 14.89 N of weight), so it sits at its 0.273 N.m limit
+# (hover_roll_integrator_fraction 1.0). It also fails (a) and touches down; negative/heavy-rig-992-com-offset.toml is
+# the control that fails (c) alone.
 # Run (from the repository root): target/release/marv-run --card marv-card/marv.toml --env env/default.toml --seed 1 \
 #   --scenario scenarios/negative/heavy-rig-com-offset.toml --out <file.BIN>
 [scenario]
@@ -58,7 +62,7 @@ stick_thrust_max_g = 2.0
 
 [rc]
 # Angle mode throughout. Lift off, hop at 1.5 m, climb to 4 m, hover 70 s (the pack sags in it; the last 4 s judge the
-# integrator), roll doublet (+0.5, -0.5 stick, 0.8 s each, then centre 3 s) and the same in pitch, height held by the
+# integrator), roll doublet (+0.5, -0.5 stick, 1.5 s each as 8b's hold, then centre 3 s) and the same in pitch, height held by the
 # pilot's throttle; then full stick 2.5 s (the climb at the pilot's thrust ceiling, PILOT_THR_MAX x the reference) and
 # back to mid stick.
 phase = [
@@ -68,11 +72,11 @@ phase = [
   { name = "hop",      after_s = 6.0, height_m = 1.5, xy = "hold" },
   { name = "climb",    after_s = 8.0, height_m = 4.0, xy = "hold" },
   { name = "hover",    after_s = 70.0, height_m = 4.0, xy = "hold" },
-  { name = "roll_a",   after_s = 0.8, height_m = 4.0, roll = 0.5 },
-  { name = "roll_b",   after_s = 0.8, height_m = 4.0, roll = -0.5 },
+  { name = "roll_a",   after_s = 1.5, height_m = 4.0, roll = 0.5 },
+  { name = "roll_b",   after_s = 1.5, height_m = 4.0, roll = -0.5 },
   { name = "roll_c",   after_s = 3.0, height_m = 4.0, roll = 0.0 },
-  { name = "pitch_a",  after_s = 0.8, height_m = 4.0, pitch = 0.5 },
-  { name = "pitch_b",  after_s = 0.8, height_m = 4.0, pitch = -0.5 },
+  { name = "pitch_a",  after_s = 1.5, height_m = 4.0, pitch = 0.5 },
+  { name = "pitch_b",  after_s = 1.5, height_m = 4.0, pitch = -0.5 },
   { name = "pitch_c",  after_s = 3.0, height_m = 4.0, pitch = 0.0 },
   { name = "full",     after_s = 2.5, throttle = 1.0 },
   { name = "recover",  after_s = 2.0, throttle = 0.5 },
@@ -81,7 +85,6 @@ phase = [
 [verdict]
 check = "heavy_rig"
 settle_window_s = 4.0             # the integrator's window: the last 4 s of the hover (its time constant is ~1 s)
-sag_done_s = 84.0                 # the profile's end: that window must start after it
 step_angle_deg = 15.0             # 0.5 stick x ANGLE_MAX 30 deg
 climb_skip_s = 0.5                # the stick step and the rotors' rise before the thrust-to-weight window
 climb_window_s = 1.0              # the thrust-to-weight window (low climb speed, the drag is off in the card anyway)

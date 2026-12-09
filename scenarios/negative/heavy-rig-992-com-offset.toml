@@ -1,0 +1,77 @@
+# Negative control for the heavy-rig gate's check (c) alone (must FAIL on hover_roll_integrator_fraction only):
+# heavy-rig-992.toml (which passes every check) with the card's own mass centred 14 mm right of the rotors' centroid.
+# Physical roll torque: 0.914 kg x 9.807 x 0.014 m = 0.125 N.m; the rate-loop integrator holds more than that at the
+# end of the sag (the plant gives less torque per commanded N.m on the sagged pack's top-end curve). Picked by
+# measurement, seed 1, card offsets 10/14/18/22 mm: integrator fraction 0.51/0.70/0.89/1.00 (22 mm saturates and also
+# fails (a)); 14 mm clears the 0.5 limit with (a) and (b) passing.
+# Run (from the repository root): target/release/marv-run --card marv-card/marv.toml --env env/default.toml --seed 1 \
+#   --scenario scenarios/negative/heavy-rig-992-com-offset.toml --out <file.BIN>
+[scenario]
+name = "heavy-rig-992-com-offset"
+duration_s = 120.0                # upper bound; the phases end it
+# Rest volts: 16.0 V (4.0 V/cell, the sim's default pack) until 24 s, down to 14.0 V (3.5 V/cell, BATT_CRT_CELL's
+# default: the lowest pack the firmware's policy flies on) by 84 s, 2 V a minute (slow enough for the pilot
+# model's throttle integrator; a 10 s ramp sank the 1518 g rig to the ground); the pack model sags it further under load.
+battery = { volts = [[0.0, 16.0], [24.0, 16.0], [84.0, 14.0]] }
+
+[initial]
+contact = "ground"
+ground_roll_pitch_deg = [0.0, 0.0]
+yaw_deg = 0.0
+rotors = "stopped"
+settle_s = 0.08
+
+[plant]
+com_offset_m = [0.0, 0.014, 0.0]     # the card's own mass centred 14 mm right
+[[plant.item]]
+name = "rig delta"
+mass_kg = 0.078                   # 0.992 - 0.914 kg, at the centre of mass
+position_frd_m = [0.0, 0.0, 0.0]
+
+[hover]
+ref_n = 9.57                      # in force from the first disarmed step
+
+[pilot]                           # the test device; adapt-heavy-seeded.toml's numbers but the stick rate
+delay_s = 0.20
+stick_rate_per_s = 20.0           # a stick step: 0.5 in 25 ms (the doublets and the climb are steps)
+ramp_stick_per_s = 0.125
+airborne_m = 0.05
+k_h = 0.8                         # 1/s
+k_v = 1.5                         # 1/s
+k_i = 0.3                         # 1/s^2
+accel_max_g = 0.10
+v_up_ms = 0.5
+v_dn_ms = 0.5
+xy_k = 1.0                        # 1/s
+xy_stick_max = 0.25               # 7.5 deg
+xy_ki = 0.25                      # 1/s^2
+stick_thrust_max_g = 2.0
+
+[rc]
+# Angle mode throughout. Lift off, hop at 1.5 m, climb to 4 m, hover 70 s (the pack sags in it; the last 4 s judge the
+# integrator), roll doublet (+0.5, -0.5 stick, 1.5 s each as 8b's hold, then centre 3 s) and the same in pitch, height held by the
+# pilot's throttle; then full stick 2.5 s (the climb at the pilot's thrust ceiling, PILOT_THR_MAX x the reference) and
+# back to mid stick.
+phase = [
+  { name = "ground",   after_s = 3.0, arm = false, throttle = "zero", mode = "low" },
+  { name = "idle",     after_s = 1.0, arm = true,  throttle = "zero" },
+  { name = "liftoff",  event = "airborne", timeout_s = 10.0, throttle = "ramp" },
+  { name = "hop",      after_s = 6.0, height_m = 1.5, xy = "hold" },
+  { name = "climb",    after_s = 8.0, height_m = 4.0, xy = "hold" },
+  { name = "hover",    after_s = 70.0, height_m = 4.0, xy = "hold" },
+  { name = "roll_a",   after_s = 1.5, height_m = 4.0, roll = 0.5 },
+  { name = "roll_b",   after_s = 1.5, height_m = 4.0, roll = -0.5 },
+  { name = "roll_c",   after_s = 3.0, height_m = 4.0, roll = 0.0 },
+  { name = "pitch_a",  after_s = 1.5, height_m = 4.0, pitch = 0.5 },
+  { name = "pitch_b",  after_s = 1.5, height_m = 4.0, pitch = -0.5 },
+  { name = "pitch_c",  after_s = 3.0, height_m = 4.0, pitch = 0.0 },
+  { name = "full",     after_s = 2.5, throttle = 1.0 },
+  { name = "recover",  after_s = 2.0, throttle = 0.5 },
+]
+
+[verdict]
+check = "heavy_rig"
+settle_window_s = 4.0             # the integrator's window: the last 4 s of the hover (its time constant is ~1 s)
+step_angle_deg = 15.0             # 0.5 stick x ANGLE_MAX 30 deg
+climb_skip_s = 0.5                # the stick step and the rotors' rise before the thrust-to-weight window
+climb_window_s = 1.0              # the thrust-to-weight window (low climb speed, the drag is off in the card anyway)

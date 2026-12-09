@@ -54,8 +54,13 @@ fn motor_fraction_spans_level_min_to_level_max() {
 struct Rig {
     /// Truth rate = the rate target this many steps late.
     lag_steps: usize,
-    /// Extra attitude past the return's setpoint, deg, over 0.1 s from 0.6 s after it.
+    /// Extra attitude past the return's setpoint, deg, over 0.1 s from 0.6 s after it (truth and estimate, or truth only).
     overshoot_deg: f64,
+    overshoot_truth_only: bool,
+    /// Truth tilted this much further than the estimate while a step is held (an estimator bias), deg.
+    truth_bias_deg: f64,
+    /// The battery profile's last row, s.
+    battery_end_s: f64,
     /// Roll rate-loop integrator in the hover, as a fraction of its limit.
     integrator_fraction: f64,
     /// Motor level in the climb.
@@ -70,6 +75,9 @@ struct Rig {
 const GOOD: Rig = Rig {
     lag_steps: 40,
     overshoot_deg: 0.0,
+    overshoot_truth_only: false,
+    truth_bias_deg: 0.0,
+    battery_end_s: 5.0,
     integrator_fraction: 0.2,
     climb_level: 1100,
     climb_flags: 0,
@@ -116,17 +124,22 @@ fn trace(r: Rig) -> Trace {
         for i in 0..2 {
             angle[i] += (sp[i] - angle[i]) * dt / tau;
         }
-        let mut shown = angle;
+        let (mut shown, mut truth) = (angle, angle);
         for (i, c0) in [(0, 11.6), (1, 16.2)] {
             if t >= c0 + 0.6 && t < c0 + 0.7 {
-                shown[i] += r.overshoot_deg;
+                truth[i] += r.overshoot_deg;
+                if !r.overshoot_truth_only {
+                    shown[i] += r.overshoot_deg;
+                }
             }
+            truth[i] += r.truth_bias_deg * sp[i] / 15.0;
         }
-        let q = {
-            let (a, b) = (shown[0].to_radians() / 2.0, shown[1].to_radians() / 2.0);
-            // Z-Y-X with yaw 0: q = q_pitch * q_roll.
+        // Z-Y-X with yaw 0: q = q_pitch * q_roll.
+        let quat = |e: [f64; 2]| {
+            let (a, b) = (e[0].to_radians() / 2.0, e[1].to_radians() / 2.0);
             [a.cos() * b.cos(), a.sin() * b.cos(), a.cos() * b.sin(), -a.sin() * b.sin()]
         };
+        let (q, q_truth) = (quat(shown), quat(truth));
         let sp_q = {
             let (a, b) = (sp[0].to_radians() / 2.0, sp[1].to_radians() / 2.0);
             [a.cos() * b.cos(), a.sin() * b.cos(), a.cos() * b.sin(), -a.sin() * b.sin()]
@@ -134,7 +147,7 @@ fn trace(r: Rig) -> Trace {
         let climbing = phase == "full";
         steps.push(Sample {
             t_us,
-            truth_q: q,
+            truth_q: q_truth,
             truth_rates: [late[0], late[1], 0.0],
             truth_accel: [0.0, 0.0, if climbing { -r.climb_up_g * G } else { 0.0 }],
             nav_q: q,
@@ -188,17 +201,18 @@ fn trace(r: Rig) -> Trace {
         rate_imax_nm: imax,
         angle_p_per_s: kp,
         angle_max_rad: f64::from(Tuning::DEFAULT.angle_max_rad),
+        battery_end_us: us(r.battery_end_s),
         ..Trace::default()
     }
 }
 
 fn verdict() -> Verdict {
-    Verdict::HeavyRig { settle_window_s: 4.0, sag_done_s: 5.0, step_angle_deg: 15.0, climb_skip_s: 0.5, climb_window_s: 1.0 }
+    Verdict::HeavyRig { settle_window_s: 4.0, step_angle_deg: 15.0, climb_skip_s: 0.5, climb_window_s: 1.0 }
 }
 
 fn failing(r: Rig) -> Vec<String> {
     let (checks, _) = heavy_rig(&verdict(), &trace(r));
-    assert_eq!(checks.len(), 15, "{:?}", checks.iter().map(|c| &c.name).collect::<Vec<_>>());
+    assert_eq!(checks.len(), 23, "{:?}", checks.iter().map(|c| &c.name).collect::<Vec<_>>());
     checks.into_iter().filter(|c| !c.pass).map(|c| format!("{} {}", c.name, c.measured)).collect()
 }
 
@@ -222,7 +236,21 @@ fn a_lag_past_the_margin_fails_only_the_phase_margins() {
 #[test]
 fn an_overshoot_past_10_pct_fails_only_the_overshoots() {
     assert_eq!(failing(Rig { overshoot_deg: 1.4, ..GOOD }), Vec::<String>::new(), "9.1 % passes");
-    assert_eq!(names(Rig { overshoot_deg: 1.6, ..GOOD }), ["roll_overshoot_pct", "pitch_overshoot_pct"]);
+    assert_eq!(names(Rig { overshoot_deg: 1.6, ..GOOD }), ["roll_return_overshoot_pct", "pitch_return_overshoot_pct"]);
+    // Judged on the worse of truth and estimate: a truth-only overshoot fails the same checks.
+    assert_eq!(names(Rig { overshoot_deg: 1.6, overshoot_truth_only: true, ..GOOD }),
+        ["roll_return_overshoot_pct", "pitch_return_overshoot_pct"]);
+}
+
+#[test]
+fn a_steady_truth_bias_under_a_held_tilt_is_not_overshoot() {
+    assert_eq!(failing(Rig { truth_bias_deg: 3.5, ..GOOD }), Vec::<String>::new());
+}
+
+#[test]
+fn the_hover_window_must_start_after_the_battery_profile_ends() {
+    assert_eq!(failing(Rig { battery_end_s: 6.0, ..GOOD }), Vec::<String>::new(), "the window is [6, 10)");
+    assert_eq!(names(Rig { battery_end_s: 6.1, ..GOOD }), ["hover_window_after_sag_s"]);
 }
 
 #[test]

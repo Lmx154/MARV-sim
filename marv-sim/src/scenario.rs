@@ -383,7 +383,6 @@ pub enum Verdict {
     /// verdict's consts; the file gives the windows.
     HeavyRig {
         settle_window_s: f64,
-        sag_done_s: f64,
         step_angle_deg: f64,
         climb_skip_s: f64,
         climb_window_s: f64,
@@ -678,7 +677,7 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             "hover_trim_tolerance"],
         "adapt" => &["adoptions", "entry_compare", "adopt_bound_s", "max_ref_error_pct", "entry_window_s", "max_saturated_pct",
             "max_height_error_m"],
-        "heavy_rig" => &["settle_window_s", "sag_done_s", "step_angle_deg", "climb_skip_s", "climb_window_s"],
+        "heavy_rig" => &["settle_window_s", "step_angle_deg", "climb_skip_s", "climb_window_s"],
         _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\", \"adapt\" or \"heavy_rig\""
             .to_string()),
     };
@@ -805,7 +804,6 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             };
             Verdict::HeavyRig {
                 settle_window_s: positive("settle_window_s")?,
-                sag_done_s: f("sag_done_s")?,
                 step_angle_deg: positive("step_angle_deg")?,
                 climb_skip_s: f("climb_skip_s")?,
                 climb_window_s: positive("climb_window_s")?,

@@ -93,6 +93,8 @@ pub struct Trace {
     pub rate_imax_nm: [f64; 3],
     pub angle_p_per_s: f64,
     pub angle_max_rad: f64,
+    /// The time of the scenario's last `battery.volts` row, us: the rest voltage is constant from there on.
+    pub battery_end_us: u64,
 }
 
 /// One `CHECK` line. `limit` carries its comparison, for example `<=1.5000`.
@@ -1104,9 +1106,11 @@ pub const HEAVY_DOUBLETS: [(&str, usize, [&str; 3]); 2] =
 pub const HEAVY_CLIMB_PHASE: &str = "full";
 /// (a) Phase margin the rate loop's lag leaves the attitude loop, `90 - ATC_ANG_RP_P x lag`: 45 deg, the usual floor.
 pub const MIN_PHASE_MARGIN_DEG: f64 = 45.0;
-/// (a) Attitude overshoot past the doublet's return, % of the step: decision-first-pair 8b's roll and pitch step limit.
+/// (a) Attitude overshoot in each doublet segment, % of its move: decision-first-pair 8b's roll and pitch step limit.
 pub const MAX_DOUBLET_OVERSHOOT_PCT: f64 = 10.0;
-/// (a) Settle band, fraction of the step angle: the 10 % band of 8b's 10-90 % rise.
+/// (a) Settled value for the overshoot, s: the mean of each segment's last 0.25 s (its truth is flat by then).
+pub const OVERSHOOT_FINAL_S: f64 = 0.25;
+/// (a) Settle band, fraction of the move: the 10 % band of 8b's 10-90 % rise.
 pub const SETTLE_BAND: f64 = 0.10;
 /// (a) Settle allowance: twice the ideal attitude loop's 10 % settle `ln 10 / ATC_ANG_RP_P`, for the rate loop and rotor lag.
 pub const SETTLE_ALLOWANCE: f64 = 2.0;
@@ -1167,9 +1171,9 @@ pub fn motor_fraction(level: u16) -> f64 {
 /// The heavy-rig gate. (a) per doublet axis: the setpoint size, the rate lag (truth body rate against the rate loop's
 /// target) as a phase-margin proxy, the attitude (estimate) overshoot and settle after the return; (b) in the climb:
 /// the largest motor command, the roll/pitch-saturated share and the thrust-to-weight; (c) at the end of the hover
-/// (after the sag): the mean roll and pitch rate-loop integrator against its limit.
+/// (after the battery profile's last row): the mean roll and pitch rate-loop integrator against its limit.
 pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
-    let Verdict::HeavyRig { settle_window_s, sag_done_s, step_angle_deg, climb_skip_s, climb_window_s } = *verdict
+    let Verdict::HeavyRig { settle_window_s, step_angle_deg, climb_skip_s, climb_window_s } = *verdict
     else { unreachable!() };
     let mut checks = Vec::new();
     let mut notes = Vec::new();
@@ -1180,7 +1184,8 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
     // (a) The doublets.
     for (axis, k, [pa, pb, pc]) in HEAVY_DOUBLETS {
         let (Some((a0, a1)), Some((b0, b1)), Some((c0, c1))) = (span(pa), span(pb), span(pc)) else {
-            for m in ["size_error_deg", "phase_margin_deg", "overshoot_pct", "settle_s"] {
+            for m in ["size_error_deg", "phase_margin_deg", "step_overshoot_pct", "step_settle_s", "reversal_overshoot_pct",
+                "reversal_settle_s", "return_overshoot_pct", "return_settle_s"] {
                 checks.push(at_most(&format!("{axis}_{m}"), f64::NAN, 0.0));
             }
             continue;
@@ -1197,28 +1202,46 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
         let lag_s = tracking_lag(&target, &measured, max_lag).map_or(f64::NAN, |n| n as f64 * STEP_US * 1e-6);
         checks.push(at_least(&format!("{axis}_phase_margin_deg"), phase_margin_proxy_deg(lag_s, trace.angle_p_per_s),
             MIN_PHASE_MARGIN_DEG));
-        // The return, from the -step of b to the centre of c, judged from the first step whose setpoint is the centre's
-        // (the pilot's sticks follow the phases after its delay).
-        let sp_c = between(trace, c0, c1).last().map_or(f64::NAN, |s| sp(s));
-        let move_deg = sp_c - between(trace, b0, b1).last().map_or(f64::NAN, |s| sp(s));
-        let dir = if move_deg.abs() > SETPOINT_TOLERANCE { move_deg.signum() } else { f64::NAN };
-        let t_ret = between(trace, c0, c1).find(|s| (sp(s) - sp_c).abs() <= SETPOINT_TOLERANCE).map_or(c1, |s| s.t_us);
-        let overshoot = largest(between(trace, t_ret, c1).map(|s| ((angle(s) - sp(s)) * dir).max(0.0))) / step_angle_deg * 100.0;
-        checks.push(at_most(&format!("{axis}_overshoot_pct"), overshoot, MAX_DOUBLET_OVERSHOOT_PCT));
-        let band = SETTLE_BAND * step_angle_deg;
-        let in_c: Vec<&Sample> = between(trace, t_ret, c1).collect();
-        let settle = match in_c.iter().rposition(|s| (angle(s) - sp(s)).abs() > band) {
-            None if !in_c.is_empty() => 0.0,
-            Some(i) if i + 1 < in_c.len() => secs(in_c[i + 1].t_us - t_ret),
-            _ => f64::NAN,
-        };
-        checks.push(at_most(&format!("{axis}_settle_s"), settle, settle_max_s));
+        // Each segment (the step to +step in a, the reversal to -step in b, the return to the centre in c) is judged from
+        // the first step whose setpoint is the segment's own (the pilot's sticks follow the phases after its delay):
+        // overshoot on the worse of truth and estimate, % of the move; settle on the estimate against the setpoint, band a
+        // tenth of the move.
+        let mut worst_truth = 0.0f64;
+        for (seg, p0, p1) in [("step", a0, a1), ("reversal", b0, b1), ("return", c0, c1)] {
+            let sp_end = between(trace, p0, p1).last().map_or(f64::NAN, |s| sp(s));
+            let sp_start = trace.steps.iter().take_while(|s| s.t_us < p0).last().map_or(f64::NAN, |s| sp(s));
+            let move_deg = sp_end - sp_start;
+            let dir = if move_deg.abs() > SETPOINT_TOLERANCE { move_deg.signum() } else { f64::NAN };
+            let t_on = between(trace, p0, p1).find(|s| (sp(s) - sp_end).abs() <= SETPOINT_TOLERANCE).map_or(p1, |s| s.t_us);
+            // Overshoot: the peak past the signal's own settled value (its mean over the segment's last
+            // OVERSHOOT_FINAL_S), so the estimate's steady tilt bias under a held tilt is not counted as overshoot.
+            let final_of = |a: fn(&Sample, usize) -> f64| mean(between(trace, p1.saturating_sub(us(OVERSHOOT_FINAL_S)), p1).map(|s| a(s, k)));
+            let past = |a: fn(&Sample, usize) -> f64| {
+                let f = final_of(a);
+                largest(between(trace, t_on, p1).map(|s| ((a(s, k) - f) * dir).max(0.0))) / move_deg.abs() * 100.0
+            };
+            let (nav_q, truth_q): (fn(&Sample, usize) -> f64, fn(&Sample, usize) -> f64) =
+                (|s, k| euler_deg(s.nav_q)[k], |s, k| euler_deg(s.truth_q)[k]);
+            let (nav_os, truth_os) = (past(nav_q), past(truth_q));
+            let truth_offset = final_of(truth_q) - sp_end;
+            worst_truth = worst_truth.max(truth_os);
+            checks.push(at_most(&format!("{axis}_{seg}_overshoot_pct"), largest([nav_os, truth_os].into_iter()),
+                MAX_DOUBLET_OVERSHOOT_PCT));
+            let band = SETTLE_BAND * move_deg.abs();
+            let held: Vec<&Sample> = between(trace, t_on, p1).collect();
+            let settle = match held.iter().rposition(|s| (angle(s) - sp(s)).abs() > band) {
+                None if !held.is_empty() => 0.0,
+                Some(i) if i + 1 < held.len() => secs(held[i + 1].t_us - t_on),
+                _ => f64::NAN,
+            };
+            checks.push(at_most(&format!("{axis}_{seg}_settle_s"), settle, settle_max_s));
+            notes.push(format!(
+                "INFO heavy {axis} {seg}: move {move_deg:.2} deg, overshoot estimate {nav_os:.2} % truth {truth_os:.2} %; truth settled {truth_offset:.2} deg off the setpoint (estimator, not judged)"));
+        }
         let peak_rate = largest(win.iter().map(|s| s.truth_rates[k].abs())).to_degrees();
         let peak_target = largest(win.iter().map(|s| s.rate_sp[k].abs())).to_degrees();
-        let truth_overshoot = largest(between(trace, t_ret, c1).map(|s| ((euler_deg(s.truth_q)[k] - sp(s)) * dir).max(0.0)))
-            / step_angle_deg * 100.0;
         notes.push(format!(
-            "INFO heavy {axis}: rate lag {:.4} s (crossover {:.2} 1/s), peak rate {peak_rate:.1} deg/s against target {peak_target:.1} deg/s; truth overshoot {truth_overshoot:.2} % (not judged)",
+            "INFO heavy {axis}: rate lag {:.4} s (crossover {:.2} 1/s), peak rate {peak_rate:.1} deg/s against target {peak_target:.1} deg/s; worst truth overshoot {worst_truth:.2} %",
             lag_s, trace.angle_p_per_s));
     }
 
@@ -1254,7 +1277,7 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
     let (h0, h1) = span(HEAVY_HOVER_PHASE).unwrap_or((u64::MAX, u64::MAX));
     let w0 = h1.saturating_sub(us(settle_window_s));
     let window_ok = h1 != u64::MAX && w0 >= h0;
-    checks.push(at_least("hover_window_after_sag_s", if window_ok { secs(w0) - sag_done_s } else { f64::NAN }, 0.0));
+    checks.push(at_least("hover_window_after_sag_s", if window_ok { secs(w0) - secs(trace.battery_end_us) } else { f64::NAN }, 0.0));
     for (k, axis) in ["roll", "pitch"].into_iter().enumerate() {
         let i = mean(between(trace, w0, h1).map(|s| s.rate_i_nm[k]));
         checks.push(at_most(&format!("hover_{axis}_integrator_fraction"), i.abs() / trace.rate_imax_nm[k], MAX_INTEGRATOR_FRACTION));
