@@ -55,6 +55,9 @@ pub struct Sample {
     pub position_covered: bool,
     /// The attitude setpoint the controller made from a Position setpoint (`StepOut.attitude_sp`); zeros otherwise.
     pub attitude_sp: [f64; 4],
+    /// The rate loop's target (`StepOut.rate.target_rads`), rad/s, and its integrator terms (`rate.i_nm`), N.m.
+    pub rate_sp: [f64; 3],
+    pub rate_i_nm: [f64; 3],
 }
 
 /// A value read from one flight step (degrees or degrees per second).
@@ -85,6 +88,11 @@ pub struct Trace {
     /// The plant's thrust per newton the flight code commands through the card's k_F: the spread point's kf_scale times a
     /// constant `[scenario] thrust_gain` (NaN when the gain changes over the run).
     pub thrust_scale: f64,
+    /// The flight code's tuning in force (`Tuning::DEFAULT` with `--params` gains): `atc_rat_imax_nm`, N.m,
+    /// `atc_ang_rp_p_per_s`, 1/s, and `angle_max_rad`.
+    pub rate_imax_nm: [f64; 3],
+    pub angle_p_per_s: f64,
+    pub angle_max_rad: f64,
 }
 
 /// One `CHECK` line. `limit` carries its comparison, for example `<=1.5000`.
@@ -247,6 +255,7 @@ pub fn judge(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
         Verdict::PosHold { .. } => pos_hold(verdict, trace),
         Verdict::TakeoffLand { .. } => takeoff_land(verdict, trace),
         Verdict::Adapt { .. } => adapt(verdict, trace),
+        Verdict::HeavyRig { .. } => heavy_rig(verdict, trace),
     }
 }
 
@@ -1084,5 +1093,177 @@ pub fn adapt(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
     notes.push(format!(
         "INFO adapt airborne {:.1} s; saturated share by bit: roll {:.3} %, pitch {:.3} %, yaw {:.3} %, thrust low {:.3} %, thrust high {:.3} %",
         airborne.len() as f64 * STEP_US * 1e-6, share(1), share(2), share(4), share(8), share(16)));
+    (checks, notes)
+}
+
+/// Heavy-rig gate phases (`[rc] phase` names): the settled hover, the roll and pitch doublets (+step, -step, centre) and
+/// the full-stick climb.
+pub const HEAVY_HOVER_PHASE: &str = "hover";
+pub const HEAVY_DOUBLETS: [(&str, usize, [&str; 3]); 2] =
+    [("roll", 0, ["roll_a", "roll_b", "roll_c"]), ("pitch", 1, ["pitch_a", "pitch_b", "pitch_c"])];
+pub const HEAVY_CLIMB_PHASE: &str = "full";
+/// (a) Phase margin the rate loop's lag leaves the attitude loop, `90 - ATC_ANG_RP_P x lag`: 45 deg, the usual floor.
+pub const MIN_PHASE_MARGIN_DEG: f64 = 45.0;
+/// (a) Attitude overshoot past the doublet's return, % of the step: decision-first-pair 8b's roll and pitch step limit.
+pub const MAX_DOUBLET_OVERSHOOT_PCT: f64 = 10.0;
+/// (a) Settle band, fraction of the step angle: the 10 % band of 8b's 10-90 % rise.
+pub const SETTLE_BAND: f64 = 0.10;
+/// (a) Settle allowance: twice the ideal attitude loop's 10 % settle `ln 10 / ATC_ANG_RP_P`, for the rate loop and rotor lag.
+pub const SETTLE_ALLOWANCE: f64 = 2.0;
+/// (a) Largest rate lag the correlation searches, s: past it the margin is negative at any ATC_ANG_RP_P above 3 1/s.
+pub const MAX_LAG_SEARCH_S: f64 = 0.5;
+/// (b) Largest motor command in the climb, fraction of LEVEL_MIN..LEVEL_MAX: a tenth of the span left for roll/pitch.
+pub const MAX_MOTOR_FRACTION: f64 = 0.90;
+/// (b) Share of climb steps with the allocator's roll or pitch bit (attitude authority cut): 1 %, adapt's saturation limit.
+pub const MAX_RP_SATURATED_FRACTION: f64 = 0.01;
+/// (b) Climb thrust-to-weight over `1 / cos ANGLE_MAX` (height held at the largest tilt the firmware commands): 10 % reserve.
+pub const CLIMB_TW_RESERVE: f64 = 1.10;
+/// (c) Steady hover rate-loop integrator against ATC_RAT_IMAX, roll and pitch: half, the rest kept for gusts and manoeuvres.
+pub const MAX_INTEGRATOR_FRACTION: f64 = 0.5;
+
+/// The lag, in samples, at which `measured` best follows `target` (largest normalised cross-correlation over lags
+/// `0..=max_lag`); `None` when no lag correlates positively.
+pub fn tracking_lag(target: &[f64], measured: &[f64], max_lag: usize) -> Option<usize> {
+    let n = target.len().min(measured.len());
+    let mut best: Option<(usize, f64)> = None;
+    for k in 0..=max_lag.min(n.saturating_sub(2)) {
+        let (mut tm, mut tt, mut mm) = (0.0, 0.0, 0.0);
+        for i in 0..n - k {
+            let (t, m) = (target[i], measured[i + k]);
+            tm += t * m;
+            tt += t * t;
+            mm += m * m;
+        }
+        let r = tm / (tt * mm).sqrt();
+        if r > 0.0 && best.is_none_or(|(_, b)| r > b) {
+            best = Some((k, r));
+        }
+    }
+    best.map(|(k, _)| k)
+}
+
+/// The attitude loop's phase margin with the rate loop taken as a pure delay: `90 - crossover x lag`, degrees.
+pub fn phase_margin_proxy_deg(lag_s: f64, crossover_rad_s: f64) -> f64 {
+    90.0 - (crossover_rad_s * lag_s).to_degrees()
+}
+
+/// Thrust over weight from the specific force along body up: `-(R^T (a - g))_z / g`.
+pub fn thrust_to_weight(q: [f64; 4], accel_ned: [f64; 3], g: f64) -> f64 {
+    let [w, x, y, z] = q;
+    // Third column of the body-to-world rotation: body z in world.
+    let bz = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)];
+    let f = [accel_ned[0], accel_ned[1], accel_ned[2] - g];
+    -(bz[0] * f[0] + bz[1] * f[1] + bz[2] * f[2]) / g
+}
+
+/// A motor level as a fraction of LEVEL_MIN..LEVEL_MAX; Stop (0) is 0.
+pub fn motor_fraction(level: u16) -> f64 {
+    if level == 0 {
+        return 0.0;
+    }
+    (f64::from(level) - f64::from(marv_card::LEVEL_MIN)) / (f64::from(marv_card::LEVEL_MAX) - f64::from(marv_card::LEVEL_MIN))
+}
+
+/// The heavy-rig gate. (a) per doublet axis: the setpoint size, the rate lag (truth body rate against the rate loop's
+/// target) as a phase-margin proxy, the attitude (estimate) overshoot and settle after the return; (b) in the climb:
+/// the largest motor command, the roll/pitch-saturated share and the thrust-to-weight; (c) at the end of the hover
+/// (after the sag): the mean roll and pitch rate-loop integrator against its limit.
+pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
+    let Verdict::HeavyRig { settle_window_s, sag_done_s, step_angle_deg, climb_skip_s, climb_window_s } = *verdict
+    else { unreachable!() };
+    let mut checks = Vec::new();
+    let mut notes = Vec::new();
+    let span = |name: &str| phase(trace, name).map(|(_, a, b)| (a, b));
+    let max_lag = (MAX_LAG_SEARCH_S * 1e6 / STEP_US) as usize;
+    let settle_max_s = SETTLE_ALLOWANCE * 10f64.ln() / trace.angle_p_per_s;
+
+    // (a) The doublets.
+    for (axis, k, [pa, pb, pc]) in HEAVY_DOUBLETS {
+        let (Some((a0, a1)), Some((b0, b1)), Some((c0, c1))) = (span(pa), span(pb), span(pc)) else {
+            for m in ["size_error_deg", "phase_margin_deg", "overshoot_pct", "settle_s"] {
+                checks.push(at_most(&format!("{axis}_{m}"), f64::NAN, 0.0));
+            }
+            continue;
+        };
+        let angle = |s: &Sample| euler_deg(s.nav_q)[k];
+        let sp = |s: &Sample| euler_deg(s.sp_q)[k];
+        let size = largest(between(trace, a0, a1).map(|s| sp(s).abs()));
+        let size_b = largest(between(trace, b0, b1).map(|s| sp(s).abs()));
+        checks.push(at_most(&format!("{axis}_size_error_deg"), (size - step_angle_deg).abs().max((size_b - step_angle_deg).abs()),
+            SETPOINT_TOLERANCE));
+        let win: Vec<&Sample> = between(trace, a0, c0 + 1_000_000).collect();
+        let target: Vec<f64> = win.iter().map(|s| s.rate_sp[k]).collect();
+        let measured: Vec<f64> = win.iter().map(|s| s.truth_rates[k]).collect();
+        let lag_s = tracking_lag(&target, &measured, max_lag).map_or(f64::NAN, |n| n as f64 * STEP_US * 1e-6);
+        checks.push(at_least(&format!("{axis}_phase_margin_deg"), phase_margin_proxy_deg(lag_s, trace.angle_p_per_s),
+            MIN_PHASE_MARGIN_DEG));
+        // The return, from the -step of b to the centre of c, judged from the first step whose setpoint is the centre's
+        // (the pilot's sticks follow the phases after its delay).
+        let sp_c = between(trace, c0, c1).last().map_or(f64::NAN, |s| sp(s));
+        let move_deg = sp_c - between(trace, b0, b1).last().map_or(f64::NAN, |s| sp(s));
+        let dir = if move_deg.abs() > SETPOINT_TOLERANCE { move_deg.signum() } else { f64::NAN };
+        let t_ret = between(trace, c0, c1).find(|s| (sp(s) - sp_c).abs() <= SETPOINT_TOLERANCE).map_or(c1, |s| s.t_us);
+        let overshoot = largest(between(trace, t_ret, c1).map(|s| ((angle(s) - sp(s)) * dir).max(0.0))) / step_angle_deg * 100.0;
+        checks.push(at_most(&format!("{axis}_overshoot_pct"), overshoot, MAX_DOUBLET_OVERSHOOT_PCT));
+        let band = SETTLE_BAND * step_angle_deg;
+        let in_c: Vec<&Sample> = between(trace, t_ret, c1).collect();
+        let settle = match in_c.iter().rposition(|s| (angle(s) - sp(s)).abs() > band) {
+            None if !in_c.is_empty() => 0.0,
+            Some(i) if i + 1 < in_c.len() => secs(in_c[i + 1].t_us - t_ret),
+            _ => f64::NAN,
+        };
+        checks.push(at_most(&format!("{axis}_settle_s"), settle, settle_max_s));
+        let peak_rate = largest(win.iter().map(|s| s.truth_rates[k].abs())).to_degrees();
+        let peak_target = largest(win.iter().map(|s| s.rate_sp[k].abs())).to_degrees();
+        let truth_overshoot = largest(between(trace, t_ret, c1).map(|s| ((euler_deg(s.truth_q)[k] - sp(s)) * dir).max(0.0)))
+            / step_angle_deg * 100.0;
+        notes.push(format!(
+            "INFO heavy {axis}: rate lag {:.4} s (crossover {:.2} 1/s), peak rate {peak_rate:.1} deg/s against target {peak_target:.1} deg/s; truth overshoot {truth_overshoot:.2} % (not judged)",
+            lag_s, trace.angle_p_per_s));
+    }
+
+    // (b) The climb.
+    match span(HEAVY_CLIMB_PHASE) {
+        Some((c0, c1)) => {
+            let fraction = largest(trace.esc.iter().filter(|(t, _)| *t >= c0 && *t < c1)
+                .flat_map(|(_, l)| l.iter().map(|&x| motor_fraction(x))));
+            checks.push(at_most("climb_max_motor_fraction", fraction, MAX_MOTOR_FRACTION));
+            let steps: Vec<&Sample> = between(trace, c0, c1).collect();
+            let share = |bits: u8| steps.iter().filter(|s| s.flags.is_none_or(|f| f & bits != 0)).count() as f64 / steps.len() as f64;
+            checks.push(at_most("climb_rp_saturated_fraction", share(1 | 2), MAX_RP_SATURATED_FRACTION));
+            let (w0, w1) = (c0 + us(climb_skip_s), (c0 + us(climb_skip_s + climb_window_s)).min(c1));
+            let tw = mean(between(trace, w0, w1).map(|s| thrust_to_weight(s.truth_q, s.truth_accel, fw_core::calib::GRAVITY_MPS2 as f64)));
+            checks.push(at_least("climb_thrust_to_weight", tw, CLIMB_TW_RESERVE / trace.angle_max_rad.cos()));
+            notes.push(format!(
+                "INFO heavy climb: {:.2} s; saturated share by bit: yaw {:.3}, thrust high {:.3}, any {:.3}; mean demand {:.2} N",
+                secs(c1.min(trace.steps.last().map_or(c0, |s| s.t_us)) - c0), share(4), share(16), share(31),
+                mean(steps.iter().map(|s| s.thrust_n))));
+        }
+        None => {
+            for m in ["climb_max_motor_fraction", "climb_rp_saturated_fraction", "climb_thrust_to_weight"] {
+                checks.push(at_most(m, f64::NAN, 0.0));
+            }
+        }
+    }
+
+    // The manoeuvres are flown, not landed: no touchdown after the first lift-off.
+    let landed = trace.liftoffs.first().map(|&t0| trace.touchdowns.iter().filter(|d| d.t_us > t0).count());
+    checks.push(count_check("touchdowns_after_liftoff", landed));
+
+    // (c) The hover after the sag.
+    let (h0, h1) = span(HEAVY_HOVER_PHASE).unwrap_or((u64::MAX, u64::MAX));
+    let w0 = h1.saturating_sub(us(settle_window_s));
+    let window_ok = h1 != u64::MAX && w0 >= h0;
+    checks.push(at_least("hover_window_after_sag_s", if window_ok { secs(w0) - sag_done_s } else { f64::NAN }, 0.0));
+    for (k, axis) in ["roll", "pitch"].into_iter().enumerate() {
+        let i = mean(between(trace, w0, h1).map(|s| s.rate_i_nm[k]));
+        checks.push(at_most(&format!("hover_{axis}_integrator_fraction"), i.abs() / trace.rate_imax_nm[k], MAX_INTEGRATOR_FRACTION));
+        notes.push(format!("INFO heavy hover {axis} integrator {i:.4} N.m (limit {:.4} N.m)", trace.rate_imax_nm[k]));
+    }
+    let level = mean(trace.esc.iter().filter(|(t, _)| *t >= w0 && *t < h1).flat_map(|(_, l)| l.iter().map(|&x| motor_fraction(x))));
+    notes.push(format!(
+        "INFO heavy hover demand: first {settle_window_s} s {:.3} N, last {settle_window_s} s {:.3} N; last window mean motor fraction {level:.4}",
+        mean(between(trace, h0, h0.saturating_add(us(settle_window_s))).map(|s| s.thrust_n)),
+        mean(between(trace, w0, h1).map(|s| s.thrust_n))));
     (checks, notes)
 }

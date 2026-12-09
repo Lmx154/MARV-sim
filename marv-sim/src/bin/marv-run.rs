@@ -1147,6 +1147,8 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
         pos_target_ne,
         position_covered,
         attitude_sp: out.attitude_sp_quat.map(f64::from),
+        rate_sp: out.rate.target_rads.map(f64::from),
+        rate_i_nm: out.rate.i_nm.map(f64::from),
     }
 }
 
@@ -2311,6 +2313,10 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     trace.weight_n = plant_card.mass.mass.v.unwrap_or(f64::NAN) * env.gravity.v.unwrap_or(f64::NAN);
     trace.thrust_scale = point.map_or(1.0, |p| p.kf_scale)
         * scenario.thrust_gain.map_or(1.0, |(_, _, g0, g1)| if g0 == g1 { g0 } else { f64::NAN });
+    let in_force = PARAM_GAINS.get().map_or(tuning, |g| tuning.with_gains(*g));
+    trace.rate_imax_nm = in_force.atc_rat_imax_nm.map(f64::from);
+    trace.angle_p_per_s = f64::from(in_force.atc_ang_rp_p_per_s);
+    trace.angle_max_rad = f64::from(in_force.angle_max_rad);
     if let Some(p) = &pilot {
         trace.phases = p.timeline().to_vec();
         // The nominal cell changes nothing of the card, the environment or the scenario's ground.

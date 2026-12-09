@@ -55,6 +55,9 @@ SUITE = [
     ('ms-smoke', 'scenarios/ms-smoke/ms-smoke.toml', HO),
     ('ms-smoke-a', 'scenarios/ms-smoke/ms-smoke-a.toml', HO),
     ('ms-smoke-c', 'scenarios/ms-smoke/ms-smoke-c.toml', HO),
+    ('heavy-rig-992', 'scenarios/heavy-rig-992.toml', []),
+    ('heavy-rig', 'scenarios/heavy-rig.toml', []),
+    ('heavy-rig-com-offset', 'scenarios/negative/heavy-rig-com-offset.toml', []),
 ]
 
 

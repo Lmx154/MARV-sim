@@ -378,6 +378,16 @@ pub enum Verdict {
         max_saturated_pct: f64,
         max_height_error_m: f64,
     },
+    /// Heavy-rig gate (the phases `verdict::HEAVY_*`): rate tracking in the roll and pitch doublets, motor headroom in
+    /// the full-stick climb, the hover's steady rate-loop integrator against its limit. The thresholds are the
+    /// verdict's consts; the file gives the windows.
+    HeavyRig {
+        settle_window_s: f64,
+        sag_done_s: f64,
+        step_angle_deg: f64,
+        climb_skip_s: f64,
+        climb_window_s: f64,
+    },
 }
 
 /// One plant point of the spread (decision first-pair 8e). The flight code keeps the compiled card.
@@ -668,7 +678,8 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             "hover_trim_tolerance"],
         "adapt" => &["adoptions", "entry_compare", "adopt_bound_s", "max_ref_error_pct", "entry_window_s", "max_saturated_pct",
             "max_height_error_m"],
-        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\" or \"adapt\""
+        "heavy_rig" => &["settle_window_s", "sag_done_s", "step_angle_deg", "climb_skip_s", "climb_window_s"],
+        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\", \"adapt\" or \"heavy_rig\""
             .to_string()),
     };
     known_keys(v, "verdict", &[&["check"], keys].concat())?;
@@ -787,6 +798,19 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             max_saturated_pct: f("max_saturated_pct")?,
             max_height_error_m: f("max_height_error_m")?,
         },
+        "heavy_rig" => {
+            let positive = |key: &str| match f(key)? {
+                x if x > 0.0 => Ok(x),
+                _ => Err(format!("verdict.{key}: must be > 0")),
+            };
+            Verdict::HeavyRig {
+                settle_window_s: positive("settle_window_s")?,
+                sag_done_s: f("sag_done_s")?,
+                step_angle_deg: positive("step_angle_deg")?,
+                climb_skip_s: f("climb_skip_s")?,
+                climb_window_s: positive("climb_window_s")?,
+            }
+        }
         _ => Verdict::RcLoss {
             on_high_s: f("on_high_s")?,
             low_s: f("low_s")?,

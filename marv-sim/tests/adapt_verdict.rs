@@ -88,6 +88,8 @@ fn trace(f: &Flight) -> Trace {
                 pos_target_ne: [f64::NAN; 2],
                 position_covered: false,
                 attitude_sp: [0.0; 4],
+                rate_sp: [0.0; 3],
+                rate_i_nm: [0.0; 3],
             }
         })
         .collect();

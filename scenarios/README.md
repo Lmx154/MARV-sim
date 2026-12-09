@@ -11,6 +11,7 @@ and seeds). Format: [scenarios](../docs/scenarios.md); how grids run: [campaigns
 | `pos-hold*.toml` | Position-hold variants with wind |
 | `spread.toml` | The basic scenarios at five plant points |
 | `adapt-light.toml`, `adapt-heavy-seeded.toml`, `adapt-heavy-seeded-close.toml`, `adapt-props.toml` | Adaptive thrust: two arms, the hover reference learned in arm 1 and flown in arm 2 (`--estimator eskf2`) |
+| `heavy-rig.toml`, `heavy-rig-992.toml` | Heavy-rig gate (`check = "heavy_rig"`): the 1518 g rig and the flying 992 g rig as its control, seeded hover reference, roll and pitch doublets, a pack sag to 14.0 V and a full-stick climb; `negative/heavy-rig-com-offset.toml` must FAIL |
 | `takeoff-land-matrix.toml` | `takeoff-land` over 5 points x 2 maps x 3 air x 3 ground x 3 seeds = 270 cells |
 | `fault/` | Diagnostic runs with injected GNSS, compass, latency and yaw faults |
 | `headmon/` | Heading-monitor runs with an injected filter yaw error |
