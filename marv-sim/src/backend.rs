@@ -164,6 +164,10 @@ impl NativeBackend {
         self
     }
 
+    pub fn set_mass(&mut self, mass_kg: f64) {
+        self.mass = mass_kg;
+    }
+
     /// The most recent touchdown, if any: the state before its hold.
     pub fn touchdown(&self) -> Option<&Touchdown> {
         self.touchdown.as_ref()

@@ -3,6 +3,11 @@
 version = 4
 
 [[package]]
+name = "adc-battery"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/adc-battery.git?rev=3d8ad8ebbbc45bb2cb4d23ccad84c77dc0989e26#3d8ad8ebbbc45bb2cb4d23ccad84c77dc0989e26"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -39,10 +44,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmm350"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/bmm350-rs.git?rev=d233caac832582f3c67be3332e12baf9970d0d6a#d233caac832582f3c67be3332e12baf9970d0d6a"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+]
+
+[[package]]
+name = "bmp581"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/bmp581-rs.git?rev=5046a13c476ca9493e5dddd3d019a23b6d05395b#5046a13c476ca9493e5dddd3d019a23b6d05395b"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cpufeatures"
@@ -140,6 +169,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fw-settings"
+version = "0.1.0"
+dependencies = [
+ "adc-battery",
+ "bmm350",
+ "bmp581",
+ "fw-core",
+ "fw-flight",
+ "icm45686",
+ "lsm6dsk320x",
+ "mavlink-device",
+ "sam-m10q",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +198,15 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+
+[[package]]
+name = "icm45686"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/icm45686-rs.git?rev=78b13c709acc2464194c08731434750b85799927#78b13c709acc2464194c08731434750b85799927"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+]
 
 [[package]]
 name = "indexmap"
@@ -176,6 +229,15 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "lsm6dsk320x"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/lsm6dsk320x-rs.git?rev=447e881bbfa43ad216563f6ed751c1936b771952#447e881bbfa43ad216563f6ed751c1936b771952"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+]
 
 [[package]]
 name = "marv-card"
@@ -201,9 +263,13 @@ dependencies = [
 name = "marv-sim"
 version = "0.1.0"
 dependencies = [
+ "dshot",
  "fw-core",
  "fw-flight",
+ "fw-settings",
  "marv-card",
+ "mavlink-device",
+ "nix",
  "toml",
 ]
 
@@ -247,6 +313,18 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "nix"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
 
 [[package]]
 name = "num-derive"
@@ -323,6 +401,17 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "sam-m10q"
+version = "0.1.0"
+source = "git+https://github.com/Lmx154/sam-m10q.git?rev=d9f6c8858118dc677dfa62b475700c45be46f350#d9f6c8858118dc677dfa62b475700c45be46f350"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+ "embedded-io",
+ "embedded-io-async",
+]
 
 [[package]]
 name = "serde_core"

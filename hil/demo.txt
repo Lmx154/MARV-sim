@@ -1,0 +1,31 @@
+center
+thr 0
+sleep 2
+arm
+sleep 2
+thr 0.8
+sleep 3
+center
+sleep 4
+stick 0 -0.6 0
+sleep 4
+center
+sleep 3
+stick 0.6 0 0
+sleep 4
+center
+sleep 3
+stick 0 0 0.6
+sleep 4
+center
+sleep 2
+stick 0 0.6 0
+sleep 4
+center
+sleep 4
+thr 0.2
+sleep 10
+thr 0
+disarm
+sleep 2
+quit

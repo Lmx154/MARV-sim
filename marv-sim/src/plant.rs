@@ -203,6 +203,14 @@ impl Plant {
         self.thrust_scale[line] = scale;
     }
 
+    pub fn set_mass(&mut self, mass_kg: f64) {
+        self.mass = mass_kg;
+    }
+
+    pub fn set_rotor_drag_linear(&mut self, n_per_mps: f64) {
+        self.drag_rotor_linear = n_per_mps;
+    }
+
     pub fn rotor_speeds(&self) -> [f64; 4] {
         self.rotor_speed
     }

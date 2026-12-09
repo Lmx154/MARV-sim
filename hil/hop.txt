@@ -1,0 +1,20 @@
+center
+thr 0
+sleep 2
+status
+arm
+sleep 2
+status
+thr 0.8
+sleep 3
+center
+sleep 5
+status
+thr 0.2
+sleep 8
+status
+thr 0
+disarm
+sleep 2
+status
+quit
