@@ -9,12 +9,15 @@ use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
 use fw_flight::gnc::{NavState, RateLog, Refused, Saturation, ThrustTorque};
 use fw_flight::mahony::Mahony;
 use fw_flight::lab::{Contract, Ekf1, Ekf2, Ukf2};
+use fw_flight::lab::adaptive_indi::AdaptiveIndi;
 use fw_flight::lab::ctl::CtlContract;
+use fw_flight::lab::geo_l1::GeoL1;
 use fw_flight::lab::indi::Indi;
 use fw_flight::lab::ladrc::Ladrc;
 use fw_flight::lab::lqi::Lqi;
 use fw_flight::lab::lqr::Lqr;
 use fw_flight::lab::so3::So3;
+use fw_flight::lab::stsmc::Stsmc;
 use fw_flight::eskf::{Aiding, Eskf, EskfStats, RING, code};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::mahony_baro::MahonyBaro;
@@ -48,6 +51,8 @@ static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static CONTROLLER: std::sync::OnceLock<CtlKind> = std::sync::OnceLock::new();
 static INDI_MODEL_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static INDI_MODEL_ENTRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AINDI_GAIN_RATIO: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
+static AINDI_ADAPT_STEPS: std::sync::Mutex<[u32; 3]> = std::sync::Mutex::new([0; 3]);
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static GATED_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRUTH_YAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -81,9 +86,10 @@ Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in 
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
 flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|mahony-baro|eskf1|eskf2|eskf3|ekf1|ekf2|ukf2 (the flight step's estimator, mahony-baro = MahonyBaro, eskf3 = SteerMix, ekf1, ekf2 and ukf2 = the controls lab's EKF1, EKF2 and UKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
 and --noaid-sigma <m> (replaces
-Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi (the flight step's controller,
+Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi|aindi|geol1|stsmc (the flight step's controller,
 default pid = CascadedPid; the others = the controls lab's law of that name inside its CtlContract around a live CascadedPid; one
-`ctl` line reports its fallbacks to the PID torque, and for indi the steps it ran on its motor model, not the rotor speeds).
+`ctl` line reports its fallbacks to the PID torque, for indi and aindi the steps it ran on its motor model, not the rotor speeds,
+and for aindi its control-effectiveness ratio estimate and update count per axis).
 Every run gives the radio HEARTBEAT time fresh at every flight step (the step's own time) unless --no-heartbeat (a scenario's
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
 every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
@@ -194,6 +200,9 @@ enum CtlKind {
     So3,
     Ladrc,
     Indi,
+    Aindi,
+    Geol1,
+    Stsmc,
 }
 
 impl CtlKind {
@@ -205,6 +214,9 @@ impl CtlKind {
             CtlKind::So3 => "so3",
             CtlKind::Ladrc => "ladrc",
             CtlKind::Indi => "indi",
+            CtlKind::Aindi => "aindi",
+            CtlKind::Geol1 => "geol1",
+            CtlKind::Stsmc => "stsmc",
         }
     }
 }
@@ -327,7 +339,10 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     "so3" => CtlKind::So3,
                     "ladrc" => CtlKind::Ladrc,
                     "indi" => CtlKind::Indi,
-                    _ => return Err(format!("--controller: {value} is not pid, lqr, lqi, so3, ladrc or indi")),
+                    "aindi" => CtlKind::Aindi,
+                    "geol1" => CtlKind::Geol1,
+                    "stsmc" => CtlKind::Stsmc,
+                    _ => return Err(format!("--controller: {value} is not pid, lqr, lqi, so3, ladrc, indi, aindi, geol1 or stsmc")),
                 };
                 let _ = CONTROLLER.set(kind);
             }
@@ -807,6 +822,9 @@ enum SimCtl {
     So3(Box<CtlContract<So3>>, Rc<StdCell<u32>>),
     Ladrc(Box<CtlContract<Ladrc>>, Rc<StdCell<u32>>),
     Indi(Box<CtlContract<Indi>>, Rc<StdCell<u32>>),
+    Aindi(Box<CtlContract<AdaptiveIndi>>, Rc<StdCell<u32>>),
+    Geol1(Box<CtlContract<GeoL1>>, Rc<StdCell<u32>>),
+    Stsmc(Box<CtlContract<Stsmc>>, Rc<StdCell<u32>>),
 }
 
 impl SimCtl {
@@ -820,6 +838,9 @@ impl SimCtl {
             CtlKind::So3 => SimCtl::So3(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, So3::new())), f),
             CtlKind::Ladrc => SimCtl::Ladrc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Ladrc::new())), f),
             CtlKind::Indi => SimCtl::Indi(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Indi::new())), f),
+            CtlKind::Aindi => SimCtl::Aindi(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, AdaptiveIndi::new())), f),
+            CtlKind::Geol1 => SimCtl::Geol1(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, GeoL1::new())), f),
+            CtlKind::Stsmc => SimCtl::Stsmc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Stsmc::new())), f),
         }
     }
 }
@@ -855,6 +876,29 @@ impl Controller for SimCtl {
                 INDI_MODEL_ENTRIES.store(c.law().model_entries(), std::sync::atomic::Ordering::Relaxed);
                 out
             }
+            SimCtl::Aindi(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                INDI_MODEL_STEPS.store(c.law().model_steps(), std::sync::atomic::Ordering::Relaxed);
+                INDI_MODEL_ENTRIES.store(c.law().model_entries(), std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut g) = AINDI_GAIN_RATIO.lock() {
+                    *g = c.law().gain_ratio();
+                }
+                if let Ok(mut a) = AINDI_ADAPT_STEPS.lock() {
+                    *a = c.law().adapt_steps();
+                }
+                out
+            }
+            SimCtl::Geol1(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+            SimCtl::Stsmc(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
         }
     }
     fn reset(&mut self) {
@@ -865,6 +909,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.reset(),
             SimCtl::Ladrc(c, _) => c.reset(),
             SimCtl::Indi(c, _) => c.reset(),
+            SimCtl::Aindi(c, _) => c.reset(),
+            SimCtl::Geol1(c, _) => c.reset(),
+            SimCtl::Stsmc(c, _) => c.reset(),
         }
     }
     fn set_speed_limit_xy(&mut self, speed_mps: f32) {
@@ -875,6 +922,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.set_speed_limit_xy(speed_mps),
             SimCtl::Ladrc(c, _) => c.set_speed_limit_xy(speed_mps),
             SimCtl::Indi(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Aindi(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Geol1(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Stsmc(c, _) => c.set_speed_limit_xy(speed_mps),
         }
     }
     fn set_gains(&mut self, gains: &Gains) {
@@ -885,6 +935,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.set_gains(gains),
             SimCtl::Ladrc(c, _) => c.set_gains(gains),
             SimCtl::Indi(c, _) => c.set_gains(gains),
+            SimCtl::Aindi(c, _) => c.set_gains(gains),
+            SimCtl::Geol1(c, _) => c.set_gains(gains),
+            SimCtl::Stsmc(c, _) => c.set_gains(gains),
         }
     }
     fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
@@ -895,6 +948,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
             SimCtl::Ladrc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
             SimCtl::Indi(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Aindi(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Geol1(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Stsmc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
         }
     }
     fn attitude_setpoint_quat(&self) -> [f32; 4] {
@@ -905,6 +961,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.attitude_setpoint_quat(),
             SimCtl::Ladrc(c, _) => c.attitude_setpoint_quat(),
             SimCtl::Indi(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Aindi(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Geol1(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Stsmc(c, _) => c.attitude_setpoint_quat(),
         }
     }
     fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES], on: bool) {
@@ -915,6 +974,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.set_rotor_hz(f1_hz, on),
             SimCtl::Ladrc(c, _) => c.set_rotor_hz(f1_hz, on),
             SimCtl::Indi(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Aindi(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Geol1(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Stsmc(c, _) => c.set_rotor_hz(f1_hz, on),
         }
     }
     fn rate_log(&self) -> RateLog {
@@ -925,6 +987,9 @@ impl Controller for SimCtl {
             SimCtl::So3(c, _) => c.rate_log(),
             SimCtl::Ladrc(c, _) => c.rate_log(),
             SimCtl::Indi(c, _) => c.rate_log(),
+            SimCtl::Aindi(c, _) => c.rate_log(),
+            SimCtl::Geol1(c, _) => c.rate_log(),
+            SimCtl::Stsmc(c, _) => c.rate_log(),
         }
     }
 }
@@ -2387,6 +2452,13 @@ every row's time is scenario time (the flight code's clock was scenario time + {
         CtlKind::Pid => {}
         CtlKind::Indi => notes.push(format!("ctl indi fallbacks {} model_steps {} model_entries {}", ctl_fallbacks.get(),
             INDI_MODEL_STEPS.load(std::sync::atomic::Ordering::Relaxed), INDI_MODEL_ENTRIES.load(std::sync::atomic::Ordering::Relaxed))),
+        CtlKind::Aindi => {
+            let g = AINDI_GAIN_RATIO.lock().map(|g| *g).unwrap_or([f32::NAN; 3]);
+            let a = AINDI_ADAPT_STEPS.lock().map(|a| *a).unwrap_or([0; 3]);
+            notes.push(format!("ctl aindi fallbacks {} model_steps {} model_entries {} gain_ratio {:.4} {:.4} {:.4} adapt_steps {} {} {}", ctl_fallbacks.get(),
+                INDI_MODEL_STEPS.load(std::sync::atomic::Ordering::Relaxed), INDI_MODEL_ENTRIES.load(std::sync::atomic::Ordering::Relaxed),
+                g[0], g[1], g[2], a[0], a[1], a[2]))
+        }
         k => notes.push(format!("ctl {} fallbacks {}", k.name(), ctl_fallbacks.get())),
     }
     for &Adoption { t_us, old_n, new_n } in &trace.adoptions {
