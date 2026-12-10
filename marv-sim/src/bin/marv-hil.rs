@@ -375,8 +375,8 @@ fn erpm_of(rotor_rads: f64) -> u32 {
 
 fn replies_of(speeds_rads: [f64; 4]) -> [u32; fw_core::esc::LINES] {
     let mut out = [reply_word(0); fw_core::esc::LINES];
-    for (element, w) in speeds_rads.iter().enumerate() {
-        if let Some(slot) = fw_core::esc::line_of_element(element).and_then(|line| out.get_mut(line)) {
+    for (line, w) in speeds_rads.iter().enumerate() {
+        if let Some(slot) = out.get_mut(line) {
             *slot = reply_word(erpm_of(*w));
         }
     }
@@ -1126,11 +1126,10 @@ mod tests {
     }
 
     #[test]
-    fn plant_rotor_speeds_make_decodable_erpm() {
+    fn each_plant_rotor_reports_on_its_own_dshot_line() {
         let rads = [0.0, 300.0, 600.0, 900.0];
         let words = replies_of(rads);
-        for (element, w) in rads.iter().enumerate() {
-            let line = fw_core::esc::line_of_element(element).unwrap_or_else(|| unreachable!());
+        for (line, w) in rads.iter().enumerate() {
             let want = erpm_of(*w);
             let got = match dshot::decode_reply(words[line]) {
                 Ok(dshot::Reply::Erpm(e)) => e.erpm(),
