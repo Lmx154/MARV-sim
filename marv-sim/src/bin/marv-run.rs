@@ -11,10 +11,12 @@ use fw_flight::mahony::Mahony;
 use fw_flight::lab::{Contract, Ekf1, Ekf2, Ukf2};
 use fw_flight::lab::adaptive_indi::AdaptiveIndi;
 use fw_flight::lab::ctl::CtlContract;
+use fw_flight::lab::empc::Empc;
 use fw_flight::lab::geo_l1::GeoL1;
 use fw_flight::lab::indi::Indi;
 use fw_flight::lab::ladrc::Ladrc;
 use fw_flight::lab::lqi::Lqi;
+use fw_flight::lab::lmpc::Lmpc;
 use fw_flight::lab::lqr::Lqr;
 use fw_flight::lab::so3::So3;
 use fw_flight::lab::stsmc::Stsmc;
@@ -53,6 +55,8 @@ static INDI_MODEL_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static INDI_MODEL_ENTRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static AINDI_GAIN_RATIO: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
 static AINDI_ADAPT_STEPS: std::sync::Mutex<[u32; 3]> = std::sync::Mutex::new([0; 3]);
+static LMPC_UNCONVERGED: std::sync::Mutex<[u32; 3]> = std::sync::Mutex::new([0; 3]);
+static LMPC_RESIDUAL: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static GATED_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRUTH_YAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -86,10 +90,11 @@ Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in 
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
 flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|mahony-baro|eskf1|eskf2|eskf3|ekf1|ekf2|ukf2 (the flight step's estimator, mahony-baro = MahonyBaro, eskf3 = SteerMix, ekf1, ekf2 and ukf2 = the controls lab's EKF1, EKF2 and UKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
 and --noaid-sigma <m> (replaces
-Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi|aindi|geol1|stsmc (the flight step's controller,
+Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi|aindi|geol1|stsmc|empc|lmpc (the flight step's controller,
 default pid = CascadedPid; the others = the controls lab's law of that name inside its CtlContract around a live CascadedPid; one
 `ctl` line reports its fallbacks to the PID torque, for indi and aindi the steps it ran on its motor model, not the rotor speeds,
-and for aindi its control-effectiveness ratio estimate and update count per axis).
+and for aindi its control-effectiveness ratio estimate and update count per axis, for lmpc its unconverged solves and last
+residual per axis).
 Every run gives the radio HEARTBEAT time fresh at every flight step (the step's own time) unless --no-heartbeat (a scenario's
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
 every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
@@ -203,6 +208,8 @@ enum CtlKind {
     Aindi,
     Geol1,
     Stsmc,
+    Empc,
+    Lmpc,
 }
 
 impl CtlKind {
@@ -217,6 +224,8 @@ impl CtlKind {
             CtlKind::Aindi => "aindi",
             CtlKind::Geol1 => "geol1",
             CtlKind::Stsmc => "stsmc",
+            CtlKind::Empc => "empc",
+            CtlKind::Lmpc => "lmpc",
         }
     }
 }
@@ -342,7 +351,9 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     "aindi" => CtlKind::Aindi,
                     "geol1" => CtlKind::Geol1,
                     "stsmc" => CtlKind::Stsmc,
-                    _ => return Err(format!("--controller: {value} is not pid, lqr, lqi, so3, ladrc, indi, aindi, geol1 or stsmc")),
+                    "empc" => CtlKind::Empc,
+                    "lmpc" => CtlKind::Lmpc,
+                    _ => return Err(format!("--controller: {value} is not pid, lqr, lqi, so3, ladrc, indi, aindi, geol1, stsmc, empc or lmpc")),
                 };
                 let _ = CONTROLLER.set(kind);
             }
@@ -825,6 +836,8 @@ enum SimCtl {
     Aindi(Box<CtlContract<AdaptiveIndi>>, Rc<StdCell<u32>>),
     Geol1(Box<CtlContract<GeoL1>>, Rc<StdCell<u32>>),
     Stsmc(Box<CtlContract<Stsmc>>, Rc<StdCell<u32>>),
+    Empc(Box<CtlContract<Empc>>, Rc<StdCell<u32>>),
+    Lmpc(Box<CtlContract<Lmpc>>, Rc<StdCell<u32>>),
 }
 
 impl SimCtl {
@@ -841,6 +854,8 @@ impl SimCtl {
             CtlKind::Aindi => SimCtl::Aindi(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, AdaptiveIndi::new())), f),
             CtlKind::Geol1 => SimCtl::Geol1(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, GeoL1::new())), f),
             CtlKind::Stsmc => SimCtl::Stsmc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Stsmc::new())), f),
+            CtlKind::Empc => SimCtl::Empc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Empc::new())), f),
+            CtlKind::Lmpc => SimCtl::Lmpc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Lmpc::new())), f),
         }
     }
 }
@@ -899,6 +914,22 @@ impl Controller for SimCtl {
                 n.set(c.fallbacks());
                 out
             }
+            SimCtl::Empc(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+            SimCtl::Lmpc(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                if let Ok(mut u) = LMPC_UNCONVERGED.lock() {
+                    *u = c.law().unconverged();
+                }
+                if let Ok(mut r) = LMPC_RESIDUAL.lock() {
+                    *r = c.law().residual_nm();
+                }
+                out
+            }
         }
     }
     fn reset(&mut self) {
@@ -912,6 +943,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.reset(),
             SimCtl::Geol1(c, _) => c.reset(),
             SimCtl::Stsmc(c, _) => c.reset(),
+            SimCtl::Empc(c, _) => c.reset(),
+            SimCtl::Lmpc(c, _) => c.reset(),
         }
     }
     fn set_speed_limit_xy(&mut self, speed_mps: f32) {
@@ -925,6 +958,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.set_speed_limit_xy(speed_mps),
             SimCtl::Geol1(c, _) => c.set_speed_limit_xy(speed_mps),
             SimCtl::Stsmc(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Empc(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Lmpc(c, _) => c.set_speed_limit_xy(speed_mps),
         }
     }
     fn set_gains(&mut self, gains: &Gains) {
@@ -938,6 +973,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.set_gains(gains),
             SimCtl::Geol1(c, _) => c.set_gains(gains),
             SimCtl::Stsmc(c, _) => c.set_gains(gains),
+            SimCtl::Empc(c, _) => c.set_gains(gains),
+            SimCtl::Lmpc(c, _) => c.set_gains(gains),
         }
     }
     fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
@@ -951,6 +988,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
             SimCtl::Geol1(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
             SimCtl::Stsmc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Empc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Lmpc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
         }
     }
     fn attitude_setpoint_quat(&self) -> [f32; 4] {
@@ -964,6 +1003,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.attitude_setpoint_quat(),
             SimCtl::Geol1(c, _) => c.attitude_setpoint_quat(),
             SimCtl::Stsmc(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Empc(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Lmpc(c, _) => c.attitude_setpoint_quat(),
         }
     }
     fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES], on: bool) {
@@ -977,6 +1018,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.set_rotor_hz(f1_hz, on),
             SimCtl::Geol1(c, _) => c.set_rotor_hz(f1_hz, on),
             SimCtl::Stsmc(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Empc(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Lmpc(c, _) => c.set_rotor_hz(f1_hz, on),
         }
     }
     fn rate_log(&self) -> RateLog {
@@ -990,6 +1033,8 @@ impl Controller for SimCtl {
             SimCtl::Aindi(c, _) => c.rate_log(),
             SimCtl::Geol1(c, _) => c.rate_log(),
             SimCtl::Stsmc(c, _) => c.rate_log(),
+            SimCtl::Empc(c, _) => c.rate_log(),
+            SimCtl::Lmpc(c, _) => c.rate_log(),
         }
     }
 }
@@ -2458,6 +2503,12 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             notes.push(format!("ctl aindi fallbacks {} model_steps {} model_entries {} gain_ratio {:.4} {:.4} {:.4} adapt_steps {} {} {}", ctl_fallbacks.get(),
                 INDI_MODEL_STEPS.load(std::sync::atomic::Ordering::Relaxed), INDI_MODEL_ENTRIES.load(std::sync::atomic::Ordering::Relaxed),
                 g[0], g[1], g[2], a[0], a[1], a[2]))
+        }
+        CtlKind::Lmpc => {
+            let u = LMPC_UNCONVERGED.lock().map(|u| *u).unwrap_or([0; 3]);
+            let r = LMPC_RESIDUAL.lock().map(|r| *r).unwrap_or([f32::NAN; 3]);
+            notes.push(format!("ctl lmpc fallbacks {} unconverged {} {} {} residual_nm {:.3e} {:.3e} {:.3e}", ctl_fallbacks.get(),
+                u[0], u[1], u[2], r[0], r[1], r[2]))
         }
         k => notes.push(format!("ctl {} fallbacks {}", k.name(), ctl_fallbacks.get())),
     }
