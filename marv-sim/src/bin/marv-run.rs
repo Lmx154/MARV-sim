@@ -8,9 +8,13 @@ use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
 use fw_flight::gnc::{NavState, RateLog, Refused, Saturation, ThrustTorque};
 use fw_flight::mahony::Mahony;
-use fw_flight::lab::{Contract, Ekf1, Ekf2};
+use fw_flight::lab::{Contract, Ekf1, Ekf2, Ukf2};
 use fw_flight::lab::ctl::CtlContract;
+use fw_flight::lab::indi::Indi;
+use fw_flight::lab::ladrc::Ladrc;
+use fw_flight::lab::lqi::Lqi;
 use fw_flight::lab::lqr::Lqr;
+use fw_flight::lab::so3::So3;
 use fw_flight::eskf::{Aiding, Eskf, EskfStats, RING, code};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::mahony_baro::MahonyBaro;
@@ -41,7 +45,9 @@ const MOTOR_POLES: i32 = 14;
 static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static CONTROLLER_LQR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CONTROLLER: std::sync::OnceLock<CtlKind> = std::sync::OnceLock::new();
+static INDI_MODEL_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static INDI_MODEL_ENTRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static GATED_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRUTH_YAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -73,11 +79,11 @@ out of range or not a number stops the run; the summary lists the gains that dif
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
-flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|eskf1|eskf2|eskf3|ekf1|ekf2 (the flight step's estimator, eskf3 = SteerMix, ekf1 and ekf2 = the controls lab's EKF1 and EKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
+flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|eskf1|eskf2|eskf3|ekf1|ekf2|ukf2 (the flight step's estimator, eskf3 = SteerMix, ekf1, ekf2 and ukf2 = the controls lab's EKF1, EKF2 and UKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
 and --noaid-sigma <m> (replaces
-Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr (the flight step's controller, default
-pid = CascadedPid; lqr = the controls lab's LQR inside its CtlContract around a live CascadedPid; one `ctl` line reports its
-fallbacks to the PID torque).
+Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi (the flight step's controller,
+default pid = CascadedPid; the others = the controls lab's law of that name inside its CtlContract around a live CascadedPid; one
+`ctl` line reports its fallbacks to the PID torque, and for indi the steps it ran on its motor model, not the rotor speeds).
 Every run gives the radio HEARTBEAT time fresh at every flight step (the step's own time) unless --no-heartbeat (a scenario's
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
 every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
@@ -176,6 +182,30 @@ enum EstKind {
     Eskf3,
     Ekf1,
     Ekf2,
+    Ukf2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtlKind {
+    Pid,
+    Lqr,
+    Lqi,
+    So3,
+    Ladrc,
+    Indi,
+}
+
+impl CtlKind {
+    fn name(self) -> &'static str {
+        match self {
+            CtlKind::Pid => "pid",
+            CtlKind::Lqr => "lqr",
+            CtlKind::Lqi => "lqi",
+            CtlKind::So3 => "so3",
+            CtlKind::Ladrc => "ladrc",
+            CtlKind::Indi => "indi",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,16 +313,21 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     "eskf3" => EstKind::Eskf3,
                     "ekf1" => EstKind::Ekf1,
                     "ekf2" => EstKind::Ekf2,
-                    _ => return Err(format!("--estimator: {value} is not mahony, eskf1, eskf2, eskf3, ekf1 or ekf2")),
+                    "ukf2" => EstKind::Ukf2,
+                    _ => return Err(format!("--estimator: {value} is not mahony, eskf1, eskf2, eskf3, ekf1, ekf2 or ukf2")),
                 })
             }
             "--controller" => {
-                let lqr = match value.as_str() {
-                    "pid" => false,
-                    "lqr" => true,
-                    _ => return Err(format!("--controller: {value} is not pid or lqr")),
+                let kind = match value.as_str() {
+                    "pid" => CtlKind::Pid,
+                    "lqr" => CtlKind::Lqr,
+                    "lqi" => CtlKind::Lqi,
+                    "so3" => CtlKind::So3,
+                    "ladrc" => CtlKind::Ladrc,
+                    "indi" => CtlKind::Indi,
+                    _ => return Err(format!("--controller: {value} is not pid, lqr, lqi, so3, ladrc or indi")),
                 };
-                CONTROLLER_LQR.store(lqr, std::sync::atomic::Ordering::Relaxed);
+                let _ = CONTROLLER.set(kind);
             }
             "--logs" => {
                 logs = Some(match value.as_str() {
@@ -744,18 +779,45 @@ impl Estimator for Lab2Steering {
     }
 }
 
+struct Lab3Steering {
+    est: Contract<Ukf2>,
+    info: Rc<StdCell<(f32, u32)>>,
+}
+
+impl Estimator for Lab3Steering {
+    fn update(&mut self, sensors: &Sensors) -> NavState {
+        let nav = self.est.update(sensors);
+        let ukf = self.est.inner();
+        let (m, _) = self.info.get();
+        let big = ukf.gyro_bias_rads().iter().fold(m, |a, b| a.max(b.abs()));
+        self.info.set((big, ukf.stats().recovered));
+        nav
+    }
+    fn set_armed(&mut self, armed: bool) {
+        self.est.set_armed(armed);
+    }
+}
+
 enum SimCtl {
     Pid(Box<CascadedPid>),
     Lqr(Box<CtlContract<Lqr>>, Rc<StdCell<u32>>),
+    Lqi(Box<CtlContract<Lqi>>, Rc<StdCell<u32>>),
+    So3(Box<CtlContract<So3>>, Rc<StdCell<u32>>),
+    Ladrc(Box<CtlContract<Ladrc>>, Rc<StdCell<u32>>),
+    Indi(Box<CtlContract<Indi>>, Rc<StdCell<u32>>),
 }
 
 impl SimCtl {
     fn new(tuning: &Tuning, fallbacks: &Rc<StdCell<u32>>) -> Self {
         let ref_n = fw_flight::hover_ref::Settings::DEFAULT.ref_n;
-        if flag(&CONTROLLER_LQR) {
-            SimCtl::Lqr(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Lqr::new())), fallbacks.clone())
-        } else {
-            SimCtl::Pid(Box::new(CascadedPid::new(tuning, IMU_RATE_HZ, ref_n)))
+        let f = fallbacks.clone();
+        match CONTROLLER.get().copied().unwrap_or(CtlKind::Pid) {
+            CtlKind::Pid => SimCtl::Pid(Box::new(CascadedPid::new(tuning, IMU_RATE_HZ, ref_n))),
+            CtlKind::Lqr => SimCtl::Lqr(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Lqr::new())), f),
+            CtlKind::Lqi => SimCtl::Lqi(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Lqi::new())), f),
+            CtlKind::So3 => SimCtl::So3(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, So3::new())), f),
+            CtlKind::Ladrc => SimCtl::Ladrc(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Ladrc::new())), f),
+            CtlKind::Indi => SimCtl::Indi(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Indi::new())), f),
         }
     }
 }
@@ -769,48 +831,98 @@ impl Controller for SimCtl {
                 n.set(c.fallbacks());
                 out
             }
+            SimCtl::Lqi(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+            SimCtl::So3(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+            SimCtl::Ladrc(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+            SimCtl::Indi(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                INDI_MODEL_STEPS.store(c.law().model_steps(), std::sync::atomic::Ordering::Relaxed);
+                INDI_MODEL_ENTRIES.store(c.law().model_entries(), std::sync::atomic::Ordering::Relaxed);
+                out
+            }
         }
     }
     fn reset(&mut self) {
         match self {
             SimCtl::Pid(c) => c.reset(),
             SimCtl::Lqr(c, _) => c.reset(),
+            SimCtl::Lqi(c, _) => c.reset(),
+            SimCtl::So3(c, _) => c.reset(),
+            SimCtl::Ladrc(c, _) => c.reset(),
+            SimCtl::Indi(c, _) => c.reset(),
         }
     }
     fn set_speed_limit_xy(&mut self, speed_mps: f32) {
         match self {
             SimCtl::Pid(c) => c.set_speed_limit_xy(speed_mps),
             SimCtl::Lqr(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Lqi(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::So3(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Ladrc(c, _) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Indi(c, _) => c.set_speed_limit_xy(speed_mps),
         }
     }
     fn set_gains(&mut self, gains: &Gains) {
         match self {
             SimCtl::Pid(c) => c.set_gains(gains),
             SimCtl::Lqr(c, _) => c.set_gains(gains),
+            SimCtl::Lqi(c, _) => c.set_gains(gains),
+            SimCtl::So3(c, _) => c.set_gains(gains),
+            SimCtl::Ladrc(c, _) => c.set_gains(gains),
+            SimCtl::Indi(c, _) => c.set_gains(gains),
         }
     }
     fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
         match self {
             SimCtl::Pid(c) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
             SimCtl::Lqr(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Lqi(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::So3(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Ladrc(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Indi(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
         }
     }
     fn attitude_setpoint_quat(&self) -> [f32; 4] {
         match self {
             SimCtl::Pid(c) => c.attitude_setpoint_quat(),
             SimCtl::Lqr(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Lqi(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::So3(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Ladrc(c, _) => c.attitude_setpoint_quat(),
+            SimCtl::Indi(c, _) => c.attitude_setpoint_quat(),
         }
     }
     fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES], on: bool) {
         match self {
             SimCtl::Pid(c) => c.set_rotor_hz(f1_hz, on),
             SimCtl::Lqr(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Lqi(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::So3(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Ladrc(c, _) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Indi(c, _) => c.set_rotor_hz(f1_hz, on),
         }
     }
     fn rate_log(&self) -> RateLog {
         match self {
             SimCtl::Pid(c) => c.rate_log(),
             SimCtl::Lqr(c, _) => c.rate_log(),
+            SimCtl::Lqi(c, _) => c.rate_log(),
+            SimCtl::So3(c, _) => c.rate_log(),
+            SimCtl::Ladrc(c, _) => c.rate_log(),
+            SimCtl::Indi(c, _) => c.rate_log(),
         }
     }
 }
@@ -997,6 +1109,7 @@ impl Steer {
             EstKind::Eskf3 => "eskf3",
             EstKind::Ekf1 => "ekf1",
             EstKind::Ekf2 => "ekf2",
+            EstKind::Ukf2 => "ukf2",
         };
         let w: Vec<f64> = match (self.t_arm, t_lo) {
             (Some(a), Some(l)) => self.hist.iter().filter(|(t, _)| *t >= a && *t <= l + 3_000_000).map(|h| h.1).collect(),
@@ -2221,6 +2334,12 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
+        Some(SteerCfg { est: EstKind::Ukf2 }) => {
+            let est = Lab3Steering { est: Contract::new(Ukf2::new(&tuning)), info: info.clone() };
+            let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
+        }
         Some(cfg) => {
             let mut t = tuning;
             let f = env.magnetic_field_ned.v.ok_or("magnetic_field.ned is \"ask\"")?;
@@ -2256,8 +2375,11 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             && ground.roll_pitch_deg.is_none_or(|rp| rp == [0.0, 0.0]);
     }
     let (checks, mut notes) = judge(&scenario.verdict, &trace);
-    if flag(&CONTROLLER_LQR) {
-        notes.push(format!("ctl lqr fallbacks {}", ctl_fallbacks.get()));
+    match CONTROLLER.get().copied().unwrap_or(CtlKind::Pid) {
+        CtlKind::Pid => {}
+        CtlKind::Indi => notes.push(format!("ctl indi fallbacks {} model_steps {} model_entries {}", ctl_fallbacks.get(),
+            INDI_MODEL_STEPS.load(std::sync::atomic::Ordering::Relaxed), INDI_MODEL_ENTRIES.load(std::sync::atomic::Ordering::Relaxed))),
+        k => notes.push(format!("ctl {} fallbacks {}", k.name(), ctl_fallbacks.get())),
     }
     for &Adoption { t_us, old_n, new_n } in &trace.adoptions {
         notes.push(format!("HOVREF t_s {:.3} {:.3} -> {:.3} N adopted", t_us as f64 * 1e-6, old_n, new_n));

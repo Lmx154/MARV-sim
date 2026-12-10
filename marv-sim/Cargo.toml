@@ -20,7 +20,7 @@ required-features = ["lint-negative"]
 marv-card = { path = "../marv-card", features = ["std"] }
 # The firmware by path: an edit to the flight code runs in the sim at once (build.rs records which commit).
 # `sim-fault`: the firmware's simulator test hooks (HM3b: yaw_inject); never in the flight image. `lab`: the controls lab's
-# estimators (--estimator ekf1|ekf2), each inside its contract.
+# estimators (--estimator ekf1|ekf2|ukf2) and controllers (--controller lqr|lqi|so3|ladrc|indi), each inside its contract.
 fw-flight = { path = "../../MARV-V2-firmware/crates/fw-flight", features = ["sim-fault", "sim", "lab"] }
 fw-core = { path = "../../MARV-V2-firmware/crates/fw-core", features = ["hil"] }
 fw-settings = { path = "../../MARV-V2-firmware/crates/fw-settings" }
