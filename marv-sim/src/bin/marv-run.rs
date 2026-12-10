@@ -2,7 +2,7 @@
 use fw_core::handshake::Handshake;
 use fw_core::rc::{RcSample, RcSource, Sticks};
 use fw_flight::alloc::CardAllocator;
-use fw_core::esc::{LINES, line_of_element};
+use fw_core::esc::LINES;
 use fw_flight::esc::hold;
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
@@ -66,10 +66,11 @@ fn flag(f: &std::sync::atomic::AtomicBool) -> bool {
 
 fn erpm_lines(speeds_rads: [f64; 4], t_us: u64) -> [Option<(u32, u64)>; LINES] {
     let mut erpm = [None; LINES];
-    for (e, w) in speeds_rads.iter().enumerate() {
-        let line = line_of_element(e).expect("four elements");
+    for (line, w) in speeds_rads.iter().enumerate() {
         let rpm = w.abs() * 60.0 / std::f64::consts::TAU;
-        erpm[line] = Some(((rpm * f64::from(MOTOR_POLES / 2)).round() as u32, t_us));
+        if let Some(slot) = erpm.get_mut(line) {
+            *slot = Some(((rpm * f64::from(MOTOR_POLES / 2)).round() as u32, t_us));
+        }
     }
     erpm
 }
@@ -2851,7 +2852,17 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::tilt_err;
+    use super::{MOTOR_POLES, erpm_lines, tilt_err};
+
+    #[test]
+    fn each_plant_rotor_reports_on_its_own_dshot_line() {
+        let rads = [0.0, 300.0, 600.0, 900.0];
+        let lines = erpm_lines(rads, 7);
+        for (line, w) in rads.iter().enumerate() {
+            let want = (w * 60.0 / std::f64::consts::TAU * f64::from(MOTOR_POLES / 2)).round() as u32;
+            assert_eq!(lines[line], Some((want, 7)), "line {line}");
+        }
+    }
 
     fn q(roll: f64, pitch: f64, yaw: f64) -> [f64; 4] {
         let (cr, sr, cp, sp, cy, sy) = ((roll / 2.0).cos(), (roll / 2.0).sin(), (pitch / 2.0).cos(), (pitch / 2.0).sin(),
