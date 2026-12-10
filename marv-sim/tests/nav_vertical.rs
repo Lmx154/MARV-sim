@@ -1,7 +1,3 @@
-//! MahonyBaro, the phase-1 steering estimator (decision-nav-eskf-20261120, Amendment B, B4 tests a1-a4), on the
-//! simulator's sensor models. a2 runs the scenario suite through `marv-run --shadow mahony-baro`; a1, a3 and a4 drive
-//! the IMU and barometer models from a synthetic truth (level; still or climbing). Expected values come from the card,
-//! `Tuning` and B3's thresholds.
 
 use fw_flight::gnc::{Estimator, NavState, Sensors};
 use fw_flight::mahony::Mahony;
@@ -14,14 +10,11 @@ use marv_sim::slow_sensors::{GNSS_DEFAULT_RATE_HZ, SlowSensors};
 use marv_sim::{Reaction, Truth};
 use std::process::Command;
 
-/// B3: |nav D - truth D| limit, m.
 const D_LIMIT_M: f64 = 0.3;
 const A2_D_MAX_NODRIFT_MEASURED_P100_M: f64 = 0.9780;
 const A2_D_LIMIT_MARGIN_FRAC: f64 = 0.1;
 const A2_SUITE_D_LIMIT_M: f64 = A2_D_MAX_NODRIFT_MEASURED_P100_M * (1.0 + A2_D_LIMIT_MARGIN_FRAC);
-/// B3: the test-only sigma honesty check.
 const SIGMAS: f64 = 3.0;
-/// B4 a2: judged from 5 s after the initialisation, us.
 const SETTLE_US: u64 = 5_000_000;
 const TICK_US: u64 = 125;
 
@@ -35,23 +28,17 @@ fn load() -> (Card, Env) {
     (card, env)
 }
 
-/// What one synthetic flight gives.
 struct Flown {
     d_max: f64,
     v_3sigma: u64,
     judged: u64,
     bias_d: f32,
     bias_d_sigma: f32,
-    /// Steps where MahonyBaro's attitude, rates or tilt/rates flags differ from Mahony's, bit for bit.
     identity_breaks: u64,
-    /// Steps where a Mahony given one gyro value one ulp up (IMU sample 1000) differs from MahonyBaro.
     perturbed_differs: u64,
 }
 
-/// Level, in the air, for `secs`: still for the first 5 s (VertKf initialises still), then a constant acceleration up
-/// to `climb_ms` over the next 5 s, then climbing at `climb_ms` (0: still throughout). The card's IMU1 and barometer
-/// models, seed 1.
-fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flown {
+fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_mps: f64) -> Flown {
     let mut imu = ImuModel::new("imu1", &card.imu1, env, Rng::new(1, 1)).expect("imu1");
     let mut slow = SlowSensors::new(card, env, GNSS_DEFAULT_RATE_HZ, 1).expect("slow sensors");
     let latency_s = card.baro.latency.v.expect("baro.latency");
@@ -63,27 +50,26 @@ fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flo
             && a.rates_rads.map(f32::to_bits) == b.rates_rads.map(f32::to_bits)
             && (a.valid.tilt, a.valid.rates) == (b.valid.tilt, b.valid.rates)
     };
-    // Truth down at the datum sample's measurement (its read time minus the latency), and the initialisation time.
     let mut init: Option<(u64, f64)> = None;
     let mut samples = 0u64;
     for k in 1..=(secs * 1e6) as u64 / TICK_US {
         let t_us = k * TICK_US;
         let t = t_us as f64 * 1e-6;
         let ramp_s = SETTLE_US as f64 * 1e-6;
-        let a = climb_ms / ramp_s;
+        let a = climb_mps / ramp_s;
         let (up, v, acc) = match t - ramp_s {
             r if r < 0.0 => (0.0, 0.0, 0.0),
             r if r < ramp_s => (0.5 * a * r * r, a * r, a),
-            r => (0.5 * a * ramp_s * ramp_s + climb_ms * (r - ramp_s), climb_ms, 0.0),
+            r => (0.5 * a * ramp_s * ramp_s + climb_mps * (r - ramp_s), climb_mps, 0.0),
         };
         let truth = Truth {
             t_us,
             position_m: [0.0, 0.0, -up],
-            velocity_ms: [0.0, 0.0, -v],
-            attitude: [1.0, 0.0, 0.0, 0.0],
+            velocity_mps: [0.0, 0.0, -v],
+            attitude_quat: [1.0, 0.0, 0.0, 0.0],
             rates_rads: [0.0; 3],
-            accel_ms2: [0.0, 0.0, -acc],
-            ang_accel_rads2: [0.0; 3],
+            accel_mps2: [0.0, 0.0, -acc],
+            ang_accel_rad_per_s2: [0.0; 3],
             on_ground: false,
             settling: false,
             reaction: Reaction::default(),
@@ -112,7 +98,7 @@ fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flo
             continue;
         }
         let ed = f64::from(nav.position_m[2]) - (truth.position_m[2] - d0);
-        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_ms[2];
+        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_mps[2];
         let sigma_v = f64::from(nav.sigma.expect("sigmas").velocity_d_mps);
         f.d_max = f.d_max.max(ed.abs());
         f.v_3sigma += u64::from(ev.abs() > SIGMAS * sigma_v);
@@ -123,8 +109,6 @@ fn fly(card: &Card, env: &Env, tuning: &Tuning, secs: f64, climb_ms: f64) -> Flo
     f
 }
 
-/// The card with the barometer's drift random walk off: a1, a3 and a4 isolate one property each; the drift's share
-/// of the error is what a2 reports on the full model.
 fn card_without_drift() -> (Card, Env) {
     let (mut card, env) = load();
     card.baro.drift_sd.v = Some(0.0);
@@ -143,8 +127,6 @@ fn a1_sim_attitude_rates_and_flags_are_mahonys_bit_for_bit() {
 #[test]
 fn a3_a_constant_accelerometer_bias_is_estimated_and_a2_holds() {
     let (mut card, env) = card_without_drift();
-    // IMU1's accelerometer bias at the card's range bound on body z (marv.toml [imu1] accel_bias range +/-0.1961
-    // m/s^2: zero-g tolerance +/-20 mg, DS ICM-45686.txt:817-819). Level, body z is earth down.
     let b = 0.1961;
     card.imu1.accel_bias.v = Some([0.0, 0.0, b]);
     let f = fly(&card, &env, &Tuning::DEFAULT, 60.0, 0.0);
@@ -153,7 +135,6 @@ fn a3_a_constant_accelerometer_bias_is_estimated_and_a2_holds() {
     assert!((f64::from(f.bias_d) - b).abs() <= SIGMAS * f64::from(f.bias_d_sigma), "bD did not converge");
     assert!(f.bias_d_sigma < Tuning::DEFAULT.nav_p0_ba_mps2);
     assert!(f.d_max <= D_LIMIT_M && f.v_3sigma == 0);
-    // Negative control: bD frozen (ba_rw = 0, P0 = 0): a2 fails.
     let frozen = Tuning { nav_ba_rw_mps2_per_sqrt_s: 0.0, nav_p0_ba_mps2: 0.0, ..Tuning::DEFAULT };
     let g = fly(&card, &env, &frozen, 60.0, 0.0);
     println!("a3 negative control (bD frozen): bD {}; D error max {:.3} m; vD > 3 sigma on {} of {}", g.bias_d, g.d_max,
@@ -165,7 +146,6 @@ fn a3_a_constant_accelerometer_bias_is_estimated_and_a2_holds() {
 #[test]
 fn a4_barometer_latency_200_ms_is_compensated_by_the_delay_term() {
     let (mut card, env) = card_without_drift();
-    // B4 a4: the barometer's latency 200 ms; climbing at twice the speed at which that lag alone reaches the limit.
     let latency_s = 0.2;
     card.baro.latency.v = Some(latency_s);
     let climb = 2.0 * D_LIMIT_M / latency_s;
@@ -178,20 +158,12 @@ fn a4_barometer_latency_200_ms_is_compensated_by_the_delay_term() {
     assert!(without.d_max > D_LIMIT_M, "negative control: no delay term must fail the limit");
 }
 
-/// The values after `shadow mahony-baro` on one line, by key.
 fn field(line: &str, key: &str) -> f64 {
     let kv: Vec<&str> = line.split("shadow mahony-baro").nth(1).expect("shadow line").split_whitespace().collect();
     let i = kv.iter().position(|k| *k == key).unwrap_or_else(|| panic!("{key} in {line}"));
     kv[i + 1].parse().expect("number")
 }
 
-/// B4 a2, judged by the owner's ruling of 2026-11-21 (decision-nav-eskf-20261120, "Owner's ruling on how test a2 of
-/// Amendment B is judged"). Height: `d_max_nodrift` (the error with the barometer model's own drift taken out) against
-/// A2_SUITE_D_LIMIT_M from 5 s after the initialisation, because the barometer-only filter cannot see its own sensor's drift; the
-/// raw `d_max` is printed, not judged. Vertical speed: `v_3sigma_pre_td` (3-sigma steps from 5 s after the
-/// initialisation until the first touchdown) must be 0, because the plant stops the vehicle in one tick at touchdown
-/// without the accelerometer seeing it; the raw `v_3sigma` is printed, not judged. Runs that never touch down are
-/// judged over the whole window.
 #[test]
 fn a2_vertical_error_in_every_scenario_across_the_spread() {
     let out = env!("CARGO_TARGET_TMPDIR");
@@ -215,7 +187,6 @@ fn a2_vertical_error_in_every_scenario_across_the_spread() {
         let o = Command::new(env!("CARGO_BIN_EXE_marv-run")).current_dir(root()).args(common).args(&job).output()
             .expect("marv-run");
         let text = String::from_utf8_lossy(&o.stdout);
-        // alt-hold is a steering scenario with its own verdict (Amendment F, F9; lead 2026-11-21): not judged by a2.
         for line in text.lines().filter(|l| l.contains("shadow mahony-baro") && !l.starts_with("alt-hold-")) {
             runs += 1;
             let name = if line.starts_with("shadow") { job[1].clone() } else { line.split_whitespace().next().unwrap().to_string() };

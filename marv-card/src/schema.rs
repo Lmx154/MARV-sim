@@ -1,8 +1,3 @@
-//! Parsing and checking of the MARV vehicle card and environment file.
-//!
-//! Schema and rules: MARV-V2-drivers/_plan/decision-sim-card-20261119.md.
-//! This file uses only std, `toml` and `sha2`, so a later `build.rs` can `include!` it.
-//! The toml values are walked by hand: one function checks one record, the rest is plain lookups.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -10,9 +5,6 @@ use std::path::Path;
 use std::process::Command;
 use toml::{Table, Value};
 
-// ---------------------------------------------------------------------------
-// The record
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tag {
@@ -21,21 +13,16 @@ pub enum Tag {
     Cad,
     Derived,
     Placeholder,
-    /// A number put to the owner and not yet approved; listed by card-check until it is.
     Proposed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Range {
-    /// `range = [min, max]`, same unit, applies to every component.
     Abs(f64, f64),
-    /// `range_pct = [lo, hi]`, percent of `v`.
     Pct(f64, f64),
-    /// `range = "ask"`: the owner has not given it.
     Ask,
 }
 
-/// One `{ v, unit, tag, src, range }` record. `v == None` means `v = "ask"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record<T> {
     pub v: Option<T>,
@@ -103,7 +90,6 @@ pub struct Propulsion {
     pub speed_at_level_min: Record<f64>,
 }
 
-/// One IMU's model numbers: position from the centre of mass (FRD, m), noise sd and bias per axis, latency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImuProfile {
     pub position: Record<[f64; 3]>,
@@ -114,24 +100,19 @@ pub struct ImuProfile {
     pub latency: Record<f64>,
 }
 
-/// The barometer's model numbers (decision-nav-eskf section 9a).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BaroProfile {
     pub pressure_noise_sd: Record<f64>,
     pub pressure_bias: Record<f64>,
     pub latency: Record<f64>,
     pub airborne_height_noise_sd: Record<f64>,
-    /// The drift random walk reaches `drift_sd` (1 sigma) after `drift_time`.
     pub drift_sd: Record<f64>,
     pub drift_time: Record<f64>,
-    /// The motion-related height error: its 1-sigma size per degree of tilt, m/deg, in the band `motion_band_lo_hz` to
-    /// `motion_band_hi_hz`.
     pub motion_error_per_deg: Record<f64>,
     pub motion_band_lo_hz: Record<f64>,
     pub motion_band_hi_hz: Record<f64>,
 }
 
-/// The compass's model numbers (section 9b): body FRD, uT.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompassProfile {
     pub field_noise_sd: Record<[f64; 3]>,
@@ -140,14 +121,12 @@ pub struct CompassProfile {
     pub latency: Record<f64>,
 }
 
-/// The GNSS receiver's model numbers (section 9c).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GnssProfile {
     pub horizontal_sd: Record<f64>,
     pub vertical_sd: Record<f64>,
     pub velocity_sd: Record<f64>,
     pub latency: Record<f64>,
-    /// The slow (Gauss-Markov) position error: sigma per horizontal axis, vertical sigma, time constant.
     pub slow_horizontal_sd: Record<f64>,
     pub slow_vertical_sd: Record<f64>,
     pub slow_time_constant: Record<f64>,
@@ -170,7 +149,6 @@ pub struct Card {
     pub baro: BaroProfile,
     pub compass: CompassProfile,
     pub gnss: GnssProfile,
-    /// Lowercase hex SHA-256 of the file bytes.
     pub sha256: String,
     open: Vec<String>,
 }
@@ -198,13 +176,9 @@ const ENV_EXEMPT: [&str; 1] = ["env"];
 const POSITIONS: [&str; 4] = ["front_right", "rear_right", "front_left", "rear_left"];
 const EMPTY_REGION: &str = "generated region is empty: run CAD:tools/make_card.py";
 
-// ---------------------------------------------------------------------------
-// Check 1 and 2: one record
-// ---------------------------------------------------------------------------
 
 fn num(v: &Value) -> Option<f64> {
     match v {
-        // TOML allows `nan` and `inf`; neither is a number a card may carry.
         Value::Float(x) if x.is_finite() => Some(*x),
         Value::Integer(i) => Some(*i as f64),
         _ => None,
@@ -227,7 +201,6 @@ fn mat3(v: &Value) -> Option<[[f64; 3]; 3]> {
     Some([vec3(&a[0])?, vec3(&a[1])?, vec3(&a[2])?])
 }
 
-/// Every component of a number, a 3-vector or a 3x3 matrix, or None if `v` is none of these.
 fn components(v: &Value) -> Option<Vec<f64>> {
     if let Some(x) = num(v) {
         return Some(vec![x]);
@@ -260,7 +233,6 @@ fn text_field(t: &Table, path: &str, key: &str, errs: &mut Vec<String>) -> Strin
     }
 }
 
-/// Parse and check one record (checks 1 and 2). `v` is kept as a toml value.
 fn parse_raw(path: &str, val: &Value) -> Result<Record<Value>, Vec<String>> {
     let Some(t) = val.as_table() else {
         return Err(vec![format!(
@@ -336,7 +308,6 @@ fn parse_raw(path: &str, val: &Value) -> Result<Record<Value>, Vec<String>> {
         }
     }
 
-    // Check 2
     if tag == Some(Tag::Placeholder) && range.is_none() {
         errs.push(format!(
             "{path}: a placeholder must carry range = [min, max], range_pct = [lo, hi] or range = \"ask\""
@@ -369,7 +340,6 @@ fn parse_raw(path: &str, val: &Value) -> Result<Record<Value>, Vec<String>> {
     })
 }
 
-/// Walk every non-exempt table (checks 1 and 2, and the open list), typed or not.
 fn walk(root: &Table, exempt: &[&str], errs: &mut Vec<String>, open: &mut Vec<String>) {
     for (name, val) in root {
         if exempt.contains(&name.as_str()) {
@@ -409,9 +379,6 @@ fn walk(root: &Table, exempt: &[&str], errs: &mut Vec<String>, open: &mut Vec<St
     }
 }
 
-// ---------------------------------------------------------------------------
-// Typed lookups
-// ---------------------------------------------------------------------------
 
 trait Shape: Sized {
     const NAME: &'static str;
@@ -524,12 +491,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-// ---------------------------------------------------------------------------
-// Check 3: generated region
-// ---------------------------------------------------------------------------
 
-/// Lowercase hex SHA-256 of the lines strictly between the BEGIN and END marker lines,
-/// leaving out the `region_sha256 =` line, each remaining line ended by one `\n`.
 pub fn region_hash(card_text: &str) -> Result<String, String> {
     let lines: Vec<&str> = card_text.split('\n').collect();
     let begins: Vec<usize> = (0..lines.len())
@@ -566,9 +528,6 @@ pub fn region_hash(card_text: &str) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-// ---------------------------------------------------------------------------
-// Check 4: frame sanity
-// ---------------------------------------------------------------------------
 
 fn check_frame(rp: &RotorPositions, mass: &Mass, errs: &mut Vec<String>) {
     let rotors = [
@@ -625,9 +584,6 @@ fn check_frame(rp: &RotorPositions, mass: &Mass, errs: &mut Vec<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Check 5: motors
-// ---------------------------------------------------------------------------
 
 fn spin_of(s: &str) -> Option<Spin> {
     match s {
@@ -779,9 +735,6 @@ fn check_spin_cad(root: &Table, motors: &Option<Motors>, errs: &mut Vec<String>)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Card
-// ---------------------------------------------------------------------------
 
 impl Card {
     pub fn load(path: impl AsRef<Path>) -> Result<Card, Vec<String>> {
@@ -793,7 +746,6 @@ impl Card {
         Card::parse(&text)
     }
 
-    /// Checks 1 to 5 on the text of a card; returns every error found.
     pub fn parse(text: &str) -> Result<Card, Vec<String>> {
         let root = parse_toml(text)?;
         let mut errs = Vec::new();
@@ -827,8 +779,6 @@ impl Card {
         let compass = compass_profile(&root, &mut errs);
         let gnss = gnss_profile(&root, &mut errs);
 
-        // Generated region (check 3) and the tables inside it. An empty region reports one
-        // error; the missing tables behind it are not reported again.
         let region = region_hash(text);
         let empty = region.as_ref().is_err_and(|e| e == EMPTY_REGION);
         let mut gen_errs = Vec::new();
@@ -903,15 +853,11 @@ impl Card {
         .ok_or_else(|| vec!["internal error: a card field was not read".to_string()])
     }
 
-    /// One line per placeholder record, `v = "ask"` or `range = "ask"`, across all tables.
     pub fn open_items(&self) -> Vec<String> {
         self.open.clone()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Env
-// ---------------------------------------------------------------------------
 
 impl Env {
     pub fn load(path: impl AsRef<Path>) -> Result<Env, Vec<String>> {
@@ -923,13 +869,10 @@ impl Env {
         Env::parse(&text)
     }
 
-    /// Checks 1 and 2 on the text of an environment file.
     pub fn parse(text: &str) -> Result<Env, Vec<String>> {
         Env::from_root(&parse_toml(text)?)
     }
 
-    /// The environment file at `path` with each record of the override file at `home` (the owner's
-    /// `home_override`, git-ignored) put in place of the same record; then checks 1 and 2 on the result.
     pub fn load_with_home(path: impl AsRef<Path>, home: impl AsRef<Path>) -> Result<Env, Vec<String>> {
         let read = |p: &Path| {
             std::fs::read_to_string(p).map_err(|e| vec![format!("{}: cannot read: {e}", p.display())])
@@ -937,7 +880,6 @@ impl Env {
         Env::parse_with_home(&read(path.as_ref())?, &read(home.as_ref())?)
     }
 
-    /// `load_with_home` on texts. The override may hold only tables of records that the file also has.
     pub fn parse_with_home(text: &str, home: &str) -> Result<Env, Vec<String>> {
         let mut root = parse_toml(text)?;
         let over = parse_toml(home)?;
@@ -1011,12 +953,7 @@ impl Env {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Check 6: home override ignored (run by card-check only)
-// ---------------------------------------------------------------------------
 
-/// `home_override` is a path relative to the root of the git repo that contains `env_path`.
-/// It must be git-ignored there.
 pub fn check_home_override(env_path: &Path, home_override: &str) -> Result<(), String> {
     let dir = match env_path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -1053,15 +990,11 @@ pub fn check_home_override(env_path: &Path, home_override: &str) -> Result<(), S
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Obviously fake values.
     const CARD: &str = r#"
 [card]
 name = "FAKE"
@@ -1186,7 +1119,6 @@ mean_ned = { v = [0.0, 0.0, 0.0], unit = "m/s", tag = "placeholder", range = "as
 gust_sd = { v = 0.0, unit = "m/s", tag = "placeholder", range = "ask", src = "fake" }
 "#;
 
-    /// Fill in the region hash of an (edited) fixture.
     fn hashed(raw: &str) -> String {
         raw.replace("@HASH@", &region_hash(raw).unwrap())
     }
@@ -1207,7 +1139,6 @@ gust_sd = { v = 0.0, unit = "m/s", tag = "placeholder", range = "ask", src = "fa
     #[test]
     fn fixture_passes() {
         let card = Card::parse(&hashed(CARD)).unwrap();
-        // The five of before, compass.soft_iron (placeholder, range "ask") and gnss.slow_horizontal_sd (proposed).
         assert_eq!(card.open_items().len(), 7);
         assert!(card.open_items().iter().any(|l| l.starts_with("gnss.slow_horizontal_sd: proposed")));
         assert_eq!(card.gnss.slow_horizontal_sd.tag, Tag::Proposed);
@@ -1288,7 +1219,6 @@ gust_sd = { v = 0.0, unit = "m/s", tag = "placeholder", range = "ask", src = "fa
 
     #[test]
     fn home_override_replaces_records_only() {
-        // A synthetic origin: obviously fake numbers.
         let home = "[origin]\nlatitude = { v = 10.0, unit = \"deg\", tag = \"measured\", src = \"fake\" }\n\
                     [magnetic_field]\nned = { v = [2.0, 0.0, 3.0], unit = \"uT\", tag = \"derived\", src = \"fake\" }\n";
         let env = Env::parse_with_home(ENV, home).unwrap();

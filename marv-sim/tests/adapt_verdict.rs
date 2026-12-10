@@ -1,32 +1,23 @@
-//! The adapt verdict and its scenario keys on synthetic traces: two arms, Altitude entered in each, one adoption at the
-//! first disarm; each check is shown to fail on a trace that breaks it.
 
 use marv_sim::Reaction;
 use marv_sim::scenario::{Scenario, Verdict};
-use marv_sim::verdict::{Sample, Trace, adapt};
+use marv_sim::verdict::{Adoption, Sample, Trace, adapt};
 
 const STEP_US: u64 = 1250;
 const WEIGHT_N: f64 = 9.728;
 
-/// What the synthetic flight does: arm 1 over [5, 50) s, arm 2 over [55, 100) s, Altitude from 20 s and 70 s, the truth
-/// at 3.5 m except for a dip of `dip1_m` / `dip2_m` (positive: down) 1 s after each entry; the target at 3.5 m in arm 1
-/// and `target2_h_m` in arm 2 (the estimate's frame moved by the barometer's drift).
 struct Flight {
     dip1_m: f64,
     dip2_m: f64,
-    /// Steps with a saturation bit, from 30 s.
     saturated_steps: u64,
-    /// Truth height offset from the target over [40, 41) s.
     hold_offset_m: f64,
     target2_h_m: f64,
-    /// The demanded collective in arm 1 and arm 2, N.
     thrust1_n: f64,
     thrust2_n: f64,
-    /// Arm-2 hold steps from 80 s climbing at 0.5 m/s, and from 85 s with a saturation bit; both demand 30 N.
     fast2_steps: u64,
     sat2_steps: u64,
     adoptions: Vec<(u64, f64, f64)>,
-    thrust_scale: f64,
+    thrust_scale_ratio: f64,
 }
 
 impl Default for Flight {
@@ -42,7 +33,7 @@ impl Default for Flight {
             fast2_steps: 0,
             sat2_steps: 0,
             adoptions: vec![(50_000_000, 8.963, 9.70)],
-            thrust_scale: 1.0,
+            thrust_scale_ratio: 1.0,
         }
     }
 }
@@ -62,16 +53,16 @@ fn trace(f: &Flight) -> Trace {
             let sat2 = k >= sat0 && k < sat0 + f.sat2_steps;
             Sample {
                 t_us,
-                truth_q: [1.0, 0.0, 0.0, 0.0],
-                truth_rates: [0.0; 3],
-                truth_accel: [0.0; 3],
-                nav_q: [1.0, 0.0, 0.0, 0.0],
-                sp_q: [1.0, 0.0, 0.0, 0.0],
-                sp_heading_rate: 0.0,
+                truth_quat: [1.0, 0.0, 0.0, 0.0],
+                truth_rates_rads: [0.0; 3],
+                truth_accel_mps2: [0.0; 3],
+                nav_quat: [1.0, 0.0, 0.0, 0.0],
+                sp_quat: [1.0, 0.0, 0.0, 0.0],
+                sp_heading_rate_rads: 0.0,
                 armed,
                 flags: Some(if sat2 || k >= first_sat && k < first_sat + f.saturated_steps { 16 } else { 0 }),
-                truth_pos: [0.0, 0.0, -3.5 + dip + offset],
-                truth_vel: [0.0, 0.0, if fast { -0.5 } else { 0.0 }],
+                truth_pos_m: [0.0, 0.0, -3.5 + dip + offset],
+                truth_vel_mps: [0.0, 0.0, if fast { -0.5 } else { 0.0 }],
                 on_ground: !armed,
                 settling: false,
                 reaction: Reaction::default(),
@@ -79,21 +70,21 @@ fn trace(f: &Flight) -> Trace {
                 mode: if altitude { 2 } else { 1 },
                 vel_d_valid: true,
                 pos_d_valid: true,
-                nav_d: -3.5,
-                target_d: if !altitude { f64::NAN } else if t >= 55.0 { -f.target2_h_m } else { -3.5 },
+                nav_d_m: -3.5,
+                target_d_m: if !altitude { f64::NAN } else if t >= 55.0 { -f.target2_h_m } else { -3.5 },
                 thrust_n: if fast || sat2 { 30.0 } else if t >= 55.0 { f.thrust2_n } else { f.thrust1_n },
                 finite: true,
                 baro_drift_m: 0.0,
-                nav_ne: [0.0; 2],
-                pos_target_ne: [f64::NAN; 2],
+                nav_ne_m: [0.0; 2],
+                pos_target_ne_m: [f64::NAN; 2],
                 position_covered: false,
-                attitude_sp: [0.0; 4],
-                rate_sp: [0.0; 3],
+                attitude_sp_quat: [0.0; 4],
+                rate_sp_rads: [0.0; 3],
                 rate_i_nm: [0.0; 3],
             }
         })
         .collect();
-    Trace { steps, weight_n: WEIGHT_N, adoptions: f.adoptions.clone(), thrust_scale: f.thrust_scale, ..Trace::default() }
+    Trace { steps, weight_n: WEIGHT_N, adoptions: f.adoptions.iter().map(|&(t_us, old_n, new_n)| Adoption { t_us, old_n, new_n }).collect(), thrust_scale_ratio: f.thrust_scale_ratio, ..Trace::default() }
 }
 
 fn verdict() -> Verdict {
@@ -156,15 +147,13 @@ fn a_reference_more_than_5_pct_off_fails() {
 
 #[test]
 fn the_reference_is_judged_against_arm_2s_hover_command_not_m_g() {
-    // The plant needs 10.8 command N in arm 2's hold (a motor curve below k_F): 10.6 passes though m g is 9.728 N.
     let f = Flight { thrust2_n: 10.8, adoptions: vec![(50_000_000, 8.963, 10.6)], ..Flight::default() };
     assert_eq!(failing(&f), Vec::<String>::new());
     let f = Flight { thrust2_n: 10.8, ..Flight::default() };
     assert_eq!(failing(&f), vec!["adapt_ref_error_pct".to_string()]);
-    // The k_F scale and arm 1's demand (the learning window) are not judged.
     for f in [
-        Flight { thrust_scale: 0.85, ..Flight::default() },
-        Flight { thrust_scale: f64::NAN, ..Flight::default() },
+        Flight { thrust_scale_ratio: 0.85, ..Flight::default() },
+        Flight { thrust_scale_ratio: f64::NAN, ..Flight::default() },
         Flight { thrust1_n: 5.0, ..Flight::default() },
     ] {
         assert_eq!(failing(&f), Vec::<String>::new());
@@ -173,15 +162,13 @@ fn the_reference_is_judged_against_arm_2s_hover_command_not_m_g() {
 
 #[test]
 fn the_hover_command_leaves_out_climbing_and_saturated_steps() {
-    // 2 s climbing and 0.5 s saturated, both at 30 N: left out, the command stays 9.728 N.
     let f = Flight { fast2_steps: 1600, sat2_steps: 400, ..Flight::default() };
     let (checks, notes) = adapt(&verdict(), &trace(&f));
     assert!(checks.iter().all(|c| c.pass), "{:?}", checks.iter().filter(|c| !c.pass).map(|c| &c.name).collect::<Vec<_>>());
     assert!(notes[0].contains("hover command (arm 2 hold) 9.7280 N"), "{}", notes[0]);
-    // A hover command taken over them would be about 11.6 N and fail the 9.70 N adoption.
     let mut t = trace(&f);
     for s in &mut t.steps {
-        s.truth_vel[2] = 0.0;
+        s.truth_vel_mps[2] = 0.0;
         s.flags = Some(0);
     }
     let (checks, _) = adapt(&verdict(), &t);
@@ -212,7 +199,6 @@ fn an_arm_2_entry_no_better_than_arm_1_fails() {
 
 #[test]
 fn a_climb_at_entry_counts_as_an_excursion() {
-    // A seed above the weight climbs at entry: arm 1 rises 0.15 m, arm 2 sinks 0.02 m.
     let f = Flight { dip1_m: -0.15, ..Flight::default() };
     assert_eq!(failing(&f), Vec::<String>::new());
     let f = Flight { dip1_m: -0.01, ..Flight::default() };
@@ -221,7 +207,6 @@ fn a_climb_at_entry_counts_as_an_excursion() {
 
 #[test]
 fn saturation_above_1_pct_of_airborne_time_fails() {
-    // Airborne 45 + 45 s = 72 000 steps; 1 % is 720 steps.
     assert_eq!(failing(&Flight { saturated_steps: 700, ..Flight::default() }), Vec::<String>::new());
     assert_eq!(failing(&Flight { saturated_steps: 740, ..Flight::default() }), vec!["adapt_saturated_pct".to_string()]);
 }

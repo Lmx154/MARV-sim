@@ -27,7 +27,7 @@ marv-gcs --connect tcp:127.0.0.1:5760
 GZ_SIM_RESOURCE_PATH=$PWD/gz gz sim -r --force-version 8.15.0 gz/world.sdf && python3 gz/pose_bridge.py   # optional 3D view
 ```
 
-Hardware in the loop: flash the firmware's HIL build first, battery off (`FEATURES=hil tools/run.sh 120` in the firmware
+Hardware in the loop: flash the firmware's HIL build first, battery off (`FEATURES=hil tools/run.sh 120`, the firmware's own script, in the firmware
 repository), then the board flies this plant over USB:
 
 ```

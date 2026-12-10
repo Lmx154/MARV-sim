@@ -129,9 +129,9 @@ struct Ambient {
 
 impl Ambient {
     fn mass_kg(&self) -> f64 {
-        Payload { items: vec![Item { name: "payload".into(), mass_kg: self.payload_kg, position_frd_m: [0.0; 3], inertia_kg_m2: None }], ..Payload::default() }
+        Payload { items: vec![Item { name: "payload".into(), mass_meas: self.payload_kg, position_frd_m: [0.0; 3], inertia_meas: None }], ..Payload::default() }
             .compose(self.card_kg, &[[0.0; 3]; 3])
-            .mass
+            .mass_meas
     }
 
     fn set_payload_kg(&mut self, payload_kg: f64) -> Result<(), String> {
@@ -519,11 +519,11 @@ impl World {
         let initial = Truth {
             t_us: 0,
             position_m: [0.0; 3],
-            velocity_ms: [0.0; 3],
-            attitude: [1.0, 0.0, 0.0, 0.0],
+            velocity_mps: [0.0; 3],
+            attitude_quat: [1.0, 0.0, 0.0, 0.0],
             rates_rads: [0.0; 3],
-            accel_ms2: [0.0; 3],
-            ang_accel_rads2: [0.0; 3],
+            accel_mps2: [0.0; 3],
+            ang_accel_rad_per_s2: [0.0; 3],
             on_ground: false,
             settling: false,
             reaction: Reaction::default(),
@@ -589,7 +589,7 @@ impl World {
         let decay = (-dt_s / GUST_TAU_S).exp();
         let drive = self.ambient.gust_mps * (1.0 - decay * decay).sqrt();
         for g in &mut self.gust_ned_mps {
-            *g = *g * decay + drive * self.gust_rng.gaussian();
+            *g = *g * decay + drive * self.gust_rng.gaussian_norm();
         }
         let mean = self.ambient.mean_ned_mps();
         [mean[0] + self.gust_ned_mps[0], mean[1] + self.gust_ned_mps[1], mean[2]]
@@ -830,7 +830,7 @@ impl<P: Port> Session<P> {
         if let Some(slot) = self.sent_at.get_mut(usize::from(self.token) % TOKEN_RING) {
             *slot = Some(Instant::now());
         }
-        let replies = replies_of(self.world.plant.rotor_speeds());
+        let replies = replies_of(self.world.plant.rotor_speeds_rads());
         let r = imu.reading;
         self.queue(&hil::Message::Sense(hil::Sense {
             token: self.token,
@@ -858,7 +858,7 @@ impl<P: Port> Session<P> {
         if truth.t_us >= self.world.batt_due_us {
             self.world.batt_due_us = truth.t_us + BATT_PERIOD_US;
             self.queue(&hil::Message::Batt(hil::Batt {
-                voltage_v: self.world.plant.pack_volts().unwrap_or(PACK_REST_V) as f32,
+                voltage_v: self.world.plant.pack_v().unwrap_or(PACK_REST_V) as f32,
                 current_a: self.world.plant.pack_current_a().unwrap_or(0.0) as f32,
             }));
         }
@@ -987,7 +987,7 @@ fn drive<P: Port>(session: &mut Session<P>, args: &Args, gz: Option<&(UdpSocket,
         if let Some((sock, addr)) = gz.filter(|_| Instant::now() >= pose_due) {
             pose_due = (pose_due + POSE_PERIOD).max(Instant::now());
             let truth = session.world.backend.truth();
-            let (p, q) = (truth.position_m, truth.attitude);
+            let (p, q) = (truth.position_m, truth.attitude_quat);
             let _ = sock.send_to(format!("{} {} {} {} {} {} {}", p[0], p[1], p[2], q[0], q[1], q[2], q[3]).as_bytes(), addr);
         }
         if report_at.elapsed() >= REPORT_PERIOD {

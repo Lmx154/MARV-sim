@@ -1,6 +1,3 @@
-//! The alt-hold verdict on synthetic traces (decision-nav-eskf-20261120, Amendment F, F9, negative control n3): the
-//! simulator cannot make the firmware's effective mode ignore coverage, so the verdict's I6 and mode-sequence checks are
-//! shown to fail on traces whose mode does.
 
 use marv_sim::verdict::{Sample, Trace, alt_hold};
 use marv_sim::Reaction;
@@ -8,8 +5,6 @@ use marv_sim::scenario::Scenario;
 
 const STEP_US: u64 = 1250;
 
-/// A flight step at `t_us` holding the target at D = 1.5 m with the truth on it. The vertical flags are down from
-/// `drop_us` to `back_us`; the effective mode is Altitude from 0.04 s on, except where `mode_in(t, flags_ok)` says Angle.
 fn trace(drop_us: u64, back_us: u64, mode: impl Fn(u64, bool) -> u8) -> Trace {
     let steps = (0..=56_000_000 / STEP_US)
         .map(|k| {
@@ -17,16 +12,16 @@ fn trace(drop_us: u64, back_us: u64, mode: impl Fn(u64, bool) -> u8) -> Trace {
             let flags_ok = t_us < drop_us || t_us >= back_us;
             Sample {
                 t_us,
-                truth_q: [1.0, 0.0, 0.0, 0.0],
-                truth_rates: [0.0; 3],
-                truth_accel: [0.0; 3],
-                nav_q: [1.0, 0.0, 0.0, 0.0],
-                sp_q: [1.0, 0.0, 0.0, 0.0],
-                sp_heading_rate: 0.0,
+                truth_quat: [1.0, 0.0, 0.0, 0.0],
+                truth_rates_rads: [0.0; 3],
+                truth_accel_mps2: [0.0; 3],
+                nav_quat: [1.0, 0.0, 0.0, 0.0],
+                sp_quat: [1.0, 0.0, 0.0, 0.0],
+                sp_heading_rate_rads: 0.0,
                 armed: true,
                 flags: Some(0),
-                truth_pos: [0.0, 0.0, 1.5],
-                truth_vel: [0.0; 3],
+                truth_pos_m: [0.0, 0.0, 1.5],
+                truth_vel_mps: [0.0; 3],
                 on_ground: false,
                 settling: false,
                 reaction: Reaction::default(),
@@ -34,16 +29,16 @@ fn trace(drop_us: u64, back_us: u64, mode: impl Fn(u64, bool) -> u8) -> Trace {
                 mode: mode(t_us, flags_ok),
                 vel_d_valid: flags_ok,
                 pos_d_valid: flags_ok,
-                nav_d: 1.5,
-                target_d: 1.5,
+                nav_d_m: 1.5,
+                target_d_m: 1.5,
                 thrust_n: 8.96,
                 finite: true,
                 baro_drift_m: 0.0,
-                nav_ne: [0.0; 2],
-                pos_target_ne: [f64::NAN; 2],
+                nav_ne_m: [0.0; 2],
+                pos_target_ne_m: [f64::NAN; 2],
                 position_covered: false,
-                attitude_sp: [0.0; 4],
-                rate_sp: [0.0; 3],
+                attitude_sp_quat: [0.0; 4],
+                rate_sp_rads: [0.0; 3],
                 rate_i_nm: [0.0; 3],
             }
         })
@@ -57,7 +52,6 @@ fn failing(t: &Trace) -> Vec<String> {
     checks.into_iter().filter(|c| !c.pass).map(|c| c.name).collect()
 }
 
-/// The mode the firmware's rule gives: Altitude from the switch at 0.04 s while the flags are up, else Angle.
 fn by_coverage(t_us: u64, flags_ok: bool) -> u8 {
     if t_us >= 40_000 && flags_ok { 2 } else { 1 }
 }

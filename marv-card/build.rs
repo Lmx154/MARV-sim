@@ -1,5 +1,3 @@
-//! Turns marv.toml into `const` data for firmware code (`$OUT_DIR/card_consts.rs`).
-//! It loads the card with the same `src/schema.rs` the std loader uses, so the same checks run.
 
 #[expect(dead_code, reason = "build.rs includes the std loader's src/schema.rs and uses only the card half of it")]
 #[path = "src/schema.rs"]
@@ -26,7 +24,6 @@ fn run() -> Result<(), String> {
 
     let m = &card.motors;
     let p = &card.rotor_position;
-    // (motor, position record, key) for each rotor, then ordered by DShot line.
     let rotors = [
         (m.front_right, &p.front_right, "rotor_position.front_right"),
         (m.rear_right, &p.rear_right, "rotor_position.rear_right"),
@@ -65,7 +62,6 @@ fn run() -> Result<(), String> {
         return Err("marv.toml: propulsion needs level_min <= idle_level <= level_max".to_string());
     }
 
-    // M maps rotor thrusts to [thrust, torque_x, torque_y, torque_z]; MIX is its inverse.
     let mut mat = [[0.0f64; 4]; 4];
     for (i, (pos, spin)) in by_line.iter().enumerate() {
         mat[0][i] = 1.0;
@@ -85,40 +81,36 @@ fn run() -> Result<(), String> {
     }
 
     let mut out = String::new();
-    out.push_str("// Generated from marv.toml by marv-card/build.rs. Do not edit.\n\n");
-    out.push_str("/// One rotor: its thrust point, FRD from the centre of mass, m; spin +1.0 for CCW seen from above, -1.0 for CW.\n");
     out.push_str("pub struct Rotor { pub position_m: [f32; 3], pub spin: f32 }\n\n");
     out.push_str("pub const ROTORS: [Rotor; 4] = [\n");
     for (pos, spin) in by_line {
         let _ = writeln!(out, "    Rotor {{ position_m: [{:e}, {:e}, {:e}], spin: {:e} }},", pos[0] as f32, pos[1] as f32, pos[2] as f32, spin as f32);
     }
     out.push_str("];\n");
-    for (name, v, doc) in [
-        ("K_F", k_f, "propulsion.thrust_coefficient, N/(rad/s)^2"),
-        ("K_M", k_m, "propulsion.moment_coefficient, m"),
-        ("MAX_ROTOR_SPEED", max_speed, "rad/s"),
-        ("SPEED_AT_LEVEL_MIN", speed_min, "rad/s"),
-        ("MASS", mass, "kg"),
+    for (name, v) in [
+        ("K_F", k_f),
+        ("K_M", k_m),
+        ("MAX_ROTOR_SPEED", max_speed),
+        ("SPEED_AT_LEVEL_MIN", speed_min),
+        ("MASS", mass),
     ] {
-        let _ = writeln!(out, "/// {doc}\npub const {name}: f32 = {:e};", v as f32);
+        let _ = writeln!(out, "pub const {name}: f32 = {:e};", v as f32);
     }
     let _ = writeln!(out, "pub const LEVEL_MIN: u16 = {level_min};");
     let _ = writeln!(out, "pub const LEVEL_MAX: u16 = {level_max};");
     let _ = writeln!(out, "pub const IDLE_LEVEL: u16 = {idle};");
-    out.push_str("/// Rotor thrusts from a demand: T = MIX * [thrust_n, torque_x, torque_y, torque_z]; rows are DShot lines.\n");
     out.push_str("pub const MIX: [[f32; 4]; 4] = [\n");
     for row in mix {
         let _ = writeln!(out, "    [{:e}, {:e}, {:e}, {:e}],", row[0] as f32, row[1] as f32, row[2] as f32, row[3] as f32);
     }
     out.push_str("];\n");
-    let _ = writeln!(out, "/// Hex sha256 of marv.toml's bytes.\npub const CARD_SHA256: &str = \"{}\";", card.sha256);
-    let _ = writeln!(out, "/// How many of the records above are tagged placeholder.\npub const PLACEHOLDERS_USED: u32 = {n};");
+    let _ = writeln!(out, "pub const CARD_SHA256: &str = \"{}\";", card.sha256);
+    let _ = writeln!(out, "pub const PLACEHOLDERS_USED: u32 = {n};");
 
     let dest = std::env::var("OUT_DIR").map_err(|e| e.to_string())?;
     std::fs::write(format!("{dest}/card_consts.rs"), out).map_err(|e| e.to_string())
 }
 
-/// Every number the firmware uses goes through here: "ask" fails, a placeholder is counted and warned.
 fn get<T: Copy>(n: &mut u32, key: &str, r: &Record<T>) -> Result<T, String> {
     if r.tag == Tag::Placeholder {
         *n += 1;
@@ -127,7 +119,6 @@ fn get<T: Copy>(n: &mut u32, key: &str, r: &Record<T>) -> Result<T, String> {
     r.v.ok_or(format!("marv.toml: {key} is \"ask\", the firmware needs a number"))
 }
 
-/// Gauss-Jordan inverse with partial pivoting.
 fn invert(mut a: [[f64; 4]; 4]) -> Result<[[f64; 4]; 4], String> {
     let mut inv = [[0.0f64; 4]; 4];
     for (i, row) in inv.iter_mut().enumerate() {

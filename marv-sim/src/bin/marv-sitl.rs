@@ -551,11 +551,11 @@ fn run(args: Args) -> Result<(), String> {
     let initial = Truth {
         t_us: 0,
         position_m: [0.0; 3],
-        velocity_ms: [0.0; 3],
-        attitude: [1.0, 0.0, 0.0, 0.0],
+        velocity_mps: [0.0; 3],
+        attitude_quat: [1.0, 0.0, 0.0, 0.0],
         rates_rads: [0.0; 3],
-        accel_ms2: [0.0; 3],
-        ang_accel_rads2: [0.0; 3],
+        accel_mps2: [0.0; 3],
+        ang_accel_rad_per_s2: [0.0; 3],
         on_ground: false,
         settling: false,
         reaction: Reaction::default(),
@@ -653,7 +653,7 @@ fn run(args: Args) -> Result<(), String> {
             if now >= bnext {
                 bnext = now + 100_000;
                 let t_ms = now / 1000;
-                let up = bmon.step(&bcfg, t_ms, was_armed, plant.pack_volts().map(|v| fw_core::battery::Sample { pack_v: v as f32, t_ms }));
+                let up = bmon.step(&bcfg, t_ms, was_armed, plant.pack_v().map(|v| fw_core::battery::Sample { pack_v: v as f32, t_ms }));
                 bcell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
             }
             flight.set_battery_cell(bcell);
@@ -665,7 +665,7 @@ fn run(args: Args) -> Result<(), String> {
                 p.applied = true;
             }
             let sensors = Sensors { imu1: imu, imu2: None, baro, mag, gnss, external: None };
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: erpm_lines(plant.rotor_speeds(), now) });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: erpm_lines(plant.rotor_speeds_rads(), now) });
             newest = (out.t_us, out.motors);
             if let Some(p) = link.cmd.take_if(|p| p.applied) {
                 let r = flight.take_command_result();
@@ -680,7 +680,7 @@ fn run(args: Args) -> Result<(), String> {
                 home: flight.home_origin().filter(|_| ho != State::Stop),
                 gnss: link.view.gnss,
                 imu: Some(imu),
-                volts_v: plant.pack_volts().unwrap_or(PACK_REST_V),
+                volts_v: plant.pack_v().unwrap_or(PACK_REST_V),
                 amps_a: plant.pack_current_a().unwrap_or(0.0),
                 ho: ho.code(),
             };
@@ -708,7 +708,7 @@ fn run(args: Args) -> Result<(), String> {
             }
             if let Some((sock, addr)) = gz.as_ref().filter(|_| Instant::now() >= pose_due) {
                 pose_due = (pose_due + POSE_PERIOD).max(Instant::now());
-                let (p, q) = (truth.position_m, truth.attitude);
+                let (p, q) = (truth.position_m, truth.attitude_quat);
                 let _ = sock.send_to(format!("{} {} {} {} {} {} {}", p[0], p[1], p[2], q[0], q[1], q[2], q[3]).as_bytes(), addr);
             }
         }

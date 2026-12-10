@@ -1,12 +1,10 @@
-//! The heavy-rig verdict's math on synthetic traces: the lag search, the phase-margin proxy, the thrust-to-weight, the
-//! motor fraction, and each gate failing on its own when its quantity crosses the verdict's const.
 
 use fw_flight::tuning::Tuning;
 use marv_sim::pilot::{Ending, PhaseRun};
 use marv_sim::scenario::Verdict;
 use marv_sim::verdict::{
-    CLIMB_TW_RESERVE, MAX_INTEGRATOR_FRACTION, MAX_MOTOR_FRACTION, MIN_PHASE_MARGIN_DEG, Sample, Trace, heavy_rig,
-    motor_fraction, phase_margin_proxy_deg, thrust_to_weight, tracking_lag,
+    CLIMB_TW_RESERVE_RATIO, MAX_INTEGRATOR_FRAC, MAX_MOTOR_FRAC, MIN_PHASE_MARGIN_DEG, Sample, Trace, heavy_rig,
+    motor_frac, phase_margin_proxy_deg, thrust_to_weight_ratio, tracking_lag,
 };
 use marv_sim::{Reaction, Touchdown};
 
@@ -34,40 +32,30 @@ fn phase_margin_proxy_is_90_less_the_lag_phase_at_crossover() {
 #[test]
 fn thrust_to_weight_from_the_specific_force_along_body_up() {
     let level = [1.0, 0.0, 0.0, 0.0];
-    assert!((thrust_to_weight(level, [0.0; 3], G) - 1.0).abs() < 1e-12);
-    assert!((thrust_to_weight(level, [0.0, 0.0, -0.3 * G], G) - 1.3).abs() < 1e-12);
-    // Rolled 30 deg right holding height: the thrust is g / cos 30 per unit mass, the acceleration g tan 30 east.
+    assert!((thrust_to_weight_ratio(level, [0.0; 3], G) - 1.0).abs() < 1e-12);
+    assert!((thrust_to_weight_ratio(level, [0.0, 0.0, -0.3 * G], G) - 1.3).abs() < 1e-12);
     let phi = 30f64.to_radians();
     let q = [(phi / 2.0).cos(), (phi / 2.0).sin(), 0.0, 0.0];
-    assert!((thrust_to_weight(q, [0.0, G * phi.tan(), 0.0], G) - 1.0 / phi.cos()).abs() < 1e-12);
+    assert!((thrust_to_weight_ratio(q, [0.0, G * phi.tan(), 0.0], G) - 1.0 / phi.cos()).abs() < 1e-12);
 }
 
 #[test]
 fn motor_fraction_spans_level_min_to_level_max() {
-    assert_eq!(motor_fraction(0), 0.0);
-    assert_eq!(motor_fraction(marv_card::LEVEL_MIN), 0.0);
-    assert_eq!(motor_fraction(marv_card::LEVEL_MAX), 1.0);
+    assert_eq!(motor_frac(0), 0.0);
+    assert_eq!(motor_frac(marv_card::LEVEL_MIN), 0.0);
+    assert_eq!(motor_frac(marv_card::LEVEL_MAX), 1.0);
 }
 
-/// Knobs of the synthetic run.
 #[derive(Clone, Copy)]
 struct Rig {
-    /// Truth rate = the rate target this many steps late.
     lag_steps: usize,
-    /// Extra attitude past the return's setpoint, deg, over 0.1 s from 0.6 s after it (truth and estimate, or truth only).
     overshoot_deg: f64,
     overshoot_truth_only: bool,
-    /// Truth tilted this much further than the estimate while a step is held (an estimator bias), deg.
     truth_bias_deg: f64,
-    /// The battery profile's last row, s.
     battery_end_s: f64,
-    /// Roll rate-loop integrator in the hover, as a fraction of its limit.
     integrator_fraction: f64,
-    /// Motor level in the climb.
     climb_level: u16,
-    /// Allocator bits in the climb.
     climb_flags: u8,
-    /// Climb acceleration up, g.
     climb_up_g: f64,
     touchdown_in_flight: bool,
 }
@@ -85,7 +73,6 @@ const GOOD: Rig = Rig {
     touchdown_in_flight: false,
 };
 
-/// Phases, s: hover [0, 10), roll a/b/c, pitch a/b/c (0.8, 0.8, 3 s), full [19.2, 21.7).
 const PHASES: [(&str, f64, f64); 8] = [
     ("hover", 0.0, 10.0),
     ("roll_a", 10.0, 10.8),
@@ -118,8 +105,8 @@ fn trace(r: Rig) -> Trace {
             match phase { "pitch_a" => 15.0, "pitch_b" => -15.0, _ => 0.0 },
         ];
         let dt = STEP_US as f64 * 1e-6;
-        let rate_sp = [0, 1].map(|i| kp * (sp[i] - angle[i]).to_radians());
-        target_hist.push(rate_sp);
+        let rate_sp_rads = [0, 1].map(|i| kp * (sp[i] - angle[i]).to_radians());
+        target_hist.push(rate_sp_rads);
         let late = target_hist[k.saturating_sub(r.lag_steps)];
         for i in 0..2 {
             angle[i] += (sp[i] - angle[i]) * dt / tau;
@@ -134,29 +121,28 @@ fn trace(r: Rig) -> Trace {
             }
             truth[i] += r.truth_bias_deg * sp[i] / 15.0;
         }
-        // Z-Y-X with yaw 0: q = q_pitch * q_roll.
         let quat = |e: [f64; 2]| {
             let (a, b) = (e[0].to_radians() / 2.0, e[1].to_radians() / 2.0);
             [a.cos() * b.cos(), a.sin() * b.cos(), a.cos() * b.sin(), -a.sin() * b.sin()]
         };
         let (q, q_truth) = (quat(shown), quat(truth));
-        let sp_q = {
+        let sp_quat = {
             let (a, b) = (sp[0].to_radians() / 2.0, sp[1].to_radians() / 2.0);
             [a.cos() * b.cos(), a.sin() * b.cos(), a.cos() * b.sin(), -a.sin() * b.sin()]
         };
         let climbing = phase == "full";
         steps.push(Sample {
             t_us,
-            truth_q: q_truth,
-            truth_rates: [late[0], late[1], 0.0],
-            truth_accel: [0.0, 0.0, if climbing { -r.climb_up_g * G } else { 0.0 }],
-            nav_q: q,
-            sp_q,
-            sp_heading_rate: 0.0,
+            truth_quat: q_truth,
+            truth_rates_rads: [late[0], late[1], 0.0],
+            truth_accel_mps2: [0.0, 0.0, if climbing { -r.climb_up_g * G } else { 0.0 }],
+            nav_quat: q,
+            sp_quat,
+            sp_heading_rate_rads: 0.0,
             armed: true,
             flags: Some(if climbing { r.climb_flags } else { 0 }),
-            truth_pos: [0.0, 0.0, -4.0],
-            truth_vel: [0.0; 3],
+            truth_pos_m: [0.0, 0.0, -4.0],
+            truth_vel_mps: [0.0; 3],
             on_ground: false,
             settling: false,
             reaction: Reaction::default(),
@@ -164,16 +150,16 @@ fn trace(r: Rig) -> Trace {
             mode: 1,
             vel_d_valid: true,
             pos_d_valid: true,
-            nav_d: -4.0,
-            target_d: f64::NAN,
+            nav_d_m: -4.0,
+            target_d_m: f64::NAN,
             thrust_n: 16.0,
             finite: true,
             baro_drift_m: 0.0,
-            nav_ne: [0.0; 2],
-            pos_target_ne: [f64::NAN; 2],
+            nav_ne_m: [0.0; 2],
+            pos_target_ne_m: [f64::NAN; 2],
             position_covered: false,
-            attitude_sp: [0.0; 4],
-            rate_sp: [rate_sp[0], rate_sp[1], 0.0],
+            attitude_sp_quat: [0.0; 4],
+            rate_sp_rads: [rate_sp_rads[0], rate_sp_rads[1], 0.0],
             rate_i_nm: [-r.integrator_fraction * imax[0], 0.1 * imax[1], 0.0],
         });
     }
@@ -188,7 +174,7 @@ fn trace(r: Rig) -> Trace {
         .map(|&(name, a, b)| PhaseRun { name: name.into(), start_us: us(a), end: Some((us(b), Ending::Time)) })
         .collect();
     let touchdowns = if r.touchdown_in_flight {
-        vec![Touchdown { t_us: us(5.0), velocity_ms: [0.0, 0.0, 1.0], tilt_rad: 0.0, rates_rads: [0.0; 3] }]
+        vec![Touchdown { t_us: us(5.0), velocity_mps: [0.0, 0.0, 1.0], tilt_rad: 0.0, rates_rads: [0.0; 3] }]
     } else {
         Vec::new()
     };
@@ -227,7 +213,6 @@ fn the_good_rig_passes_every_check() {
 
 #[test]
 fn a_lag_past_the_margin_fails_only_the_phase_margins() {
-    // 45 deg at 4.5 1/s is 0.1745 s = 139.6 steps; 150 steps leaves less than 45 deg.
     let lag = (std::f64::consts::FRAC_PI_4 / 4.5 * 1e6 / STEP_US as f64).ceil() as usize + 10;
     assert!(phase_margin_proxy_deg(lag as f64 * 1.25e-3, 4.5) < MIN_PHASE_MARGIN_DEG);
     assert_eq!(names(Rig { lag_steps: lag, ..GOOD }), ["roll_phase_margin_deg", "pitch_phase_margin_deg"]);
@@ -237,7 +222,6 @@ fn a_lag_past_the_margin_fails_only_the_phase_margins() {
 fn an_overshoot_past_10_pct_fails_only_the_overshoots() {
     assert_eq!(failing(Rig { overshoot_deg: 1.4, ..GOOD }), Vec::<String>::new(), "9.1 % passes");
     assert_eq!(names(Rig { overshoot_deg: 1.6, ..GOOD }), ["roll_return_overshoot_pct", "pitch_return_overshoot_pct"]);
-    // Judged on the worse of truth and estimate: a truth-only overshoot fails the same checks.
     assert_eq!(names(Rig { overshoot_deg: 1.6, overshoot_truth_only: true, ..GOOD }),
         ["roll_return_overshoot_pct", "pitch_return_overshoot_pct"]);
 }
@@ -255,17 +239,17 @@ fn the_hover_window_must_start_after_the_battery_profile_ends() {
 
 #[test]
 fn the_integrator_above_half_its_limit_fails_only_the_integrator() {
-    assert_eq!(failing(Rig { integrator_fraction: MAX_INTEGRATOR_FRACTION - 0.01, ..GOOD }), Vec::<String>::new());
-    assert_eq!(names(Rig { integrator_fraction: MAX_INTEGRATOR_FRACTION + 0.01, ..GOOD }), ["hover_roll_integrator_fraction"]);
+    assert_eq!(failing(Rig { integrator_fraction: MAX_INTEGRATOR_FRAC - 0.01, ..GOOD }), Vec::<String>::new());
+    assert_eq!(names(Rig { integrator_fraction: MAX_INTEGRATOR_FRAC + 0.01, ..GOOD }), ["hover_roll_integrator_fraction"]);
 }
 
 #[test]
 fn climb_headroom_fails_on_motor_level_saturation_and_thrust_to_weight() {
     let level = |f: f64| (f64::from(marv_card::LEVEL_MIN) + f * f64::from(marv_card::LEVEL_MAX - marv_card::LEVEL_MIN)).round() as u16;
-    assert_eq!(names(Rig { climb_level: level(MAX_MOTOR_FRACTION + 0.02), ..GOOD }), ["climb_max_motor_fraction"]);
+    assert_eq!(names(Rig { climb_level: level(MAX_MOTOR_FRAC + 0.02), ..GOOD }), ["climb_max_motor_fraction"]);
     assert_eq!(names(Rig { climb_flags: 1 | 16, ..GOOD }), ["climb_rp_saturated_fraction"]);
     assert_eq!(failing(Rig { climb_flags: 16, ..GOOD }), Vec::<String>::new(), "thrust high alone keeps attitude authority");
-    let floor = CLIMB_TW_RESERVE / f64::from(Tuning::DEFAULT.angle_max_rad).cos();
+    let floor = CLIMB_TW_RESERVE_RATIO / f64::from(Tuning::DEFAULT.angle_max_rad).cos();
     assert_eq!(names(Rig { climb_up_g: floor - 1.0 - 0.01, ..GOOD }), ["climb_thrust_to_weight"]);
     assert_eq!(failing(Rig { climb_up_g: floor - 1.0 + 0.01, ..GOOD }), Vec::<String>::new());
 }

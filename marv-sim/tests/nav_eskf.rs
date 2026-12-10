@@ -1,9 +1,3 @@
-//! Eskf, the shadow filter (decision-nav-eskf-20261120, Amendment C, C7 tests c1, c2, c4 and B4 b2, b3; Amendment C-1:
-//! GNSS only while armed, the heading and north-east flags only while armed), on the simulator's sensor models. c1, c2
-//! and c4 drive the card's IMU1 model and the S1 barometer, compass and GNSS models from a synthetic truth (still and
-//! disarmed, armed, then legs with stick-sized tilt and turns); faults edit the sample stream. b2, b3 and the suite
-//! part of c1 run the scenario suite through `marv-run --shadow eskf`. Expected values come from the card, the env,
-//! `Tuning` and the decision's numbers.
 
 use fw_flight::eskf::Eskf;
 use fw_flight::gnc::{Estimator, Sensors};
@@ -11,21 +5,18 @@ use fw_flight::tuning::Tuning;
 use marv_card::{Card, Env};
 use marv_sim::rng::Rng;
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
-use marv_sim::slow_sensors::{GNSS_DEFAULT_RATE_HZ, Origin, SlowSensors, ned_from_geo};
+use marv_sim::slow_sensors::{GNSS_DEFAULT_RATE_HZ, Origin, SlowSensors, ned_from_geo_m};
 use marv_sim::{Reaction, Truth};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::process::Command;
 
-/// C1d / 9g: heading bound, deg (= nav_heading_valid_sigma_rad).
 const HEADING_LIMIT_DEG: f64 = 15.0;
-/// B3: the test-only sigma honesty check.
 const SIGMAS: f64 = 3.0;
 const B2_D_MAX_NODRIFT_MEASURED_P100_M: f64 = 0.8871;
 const B2_D_LIMIT_MARGIN_FRAC: f64 = 0.1;
 const D_LIMIT_M: f64 = B2_D_MAX_NODRIFT_MEASURED_P100_M * (1.0 + B2_D_LIMIT_MARGIN_FRAC);
 const TICK_US: u64 = 125;
-/// The synthetic flight: armed at 5 s, "take-off" (the end of a ground anomaly) at 7 s, 70 s long.
 const ARM_S: f64 = 5.0;
 const TAKEOFF_S: f64 = 7.0;
 const SECS: f64 = 70.0;
@@ -40,7 +31,6 @@ fn load() -> (Card, Env) {
     (card, env)
 }
 
-/// The tuning with the declination of the sim's field (C4: tests set it from the env).
 fn tuning(env: &Env) -> Tuning {
     let f = env.magnetic_field_ned.v.expect("field");
     Tuning { nav_mag_declination_rad: f[1].atan2(f[0]) as f32, ..Tuning::DEFAULT }
@@ -49,10 +39,7 @@ fn tuning(env: &Env) -> Tuning {
 #[derive(Clone, Copy, PartialEq)]
 enum MagEdit {
     None,
-    /// The compass turned about body z, rad (strength and inclination unchanged: it passes the health test).
     Turn(f64),
-    /// Log 186's take-off spot until TAKEOFF_S (A4, C7 c2): 0.84 of the strength, inclination 75 deg, heading 25 deg
-    /// off; `health_off` widens the sample's tolerances so that the test passes everything (the negative control).
     Anomaly { health_off: bool },
 }
 
@@ -63,8 +50,6 @@ struct Score {
     hdg_worst_deg: f64,
     ne_valid_s: f64,
     ne_out3: u64,
-    /// R3 (lead, 2026-11-21, reported only): steps outside 3 sigma with the position error taken against truth plus the
-    /// GNSS model's own slow (Gauss-Markov) error, the principle approved for the barometer's drift.
     ne_out3_slow: u64,
     ne_steps: u64,
     ne_pmax: f64,
@@ -74,13 +59,10 @@ struct Score {
     tilt_rms_deg: f64,
 }
 
-/// Smooth bump: peak * sin^2 over [t0, t0 + len].
 fn bump(t: f64, t0: f64, len: f64, peak: f64) -> f64 {
     if t < t0 || t > t0 + len { 0.0 } else { peak * (PI * (t - t0) / len).sin().powi(2) }
 }
 
-/// NED acceleration and yaw rate of the synthetic flight at `t` (s): a 1 m climb, then legs north, east, south-west
-/// with 2 m/s^2 bumps (tilt about 11 deg) and 90 deg turns between them.
 fn profile(t: f64) -> ([f64; 3], f64) {
     let mut a = [0.0; 3];
     a[2] += bump(t, 8.0, 1.0, -2.0) + bump(t, 9.0, 1.0, 2.0);
@@ -96,8 +78,7 @@ fn profile(t: f64) -> ([f64; 3], f64) {
     (a, yaw_rate)
 }
 
-/// Body to NED from the thrust direction (body -z along the specific force) and the yaw.
-fn attitude(a: [f64; 3], yaw: f64, g: f64) -> [f64; 4] {
+fn attitude_quat(a: [f64; 3], yaw: f64, g: f64) -> [f64; 4] {
     let f = [a[0], a[1], a[2] - g];
     let n = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
     let z = [-f[0] / n, -f[1] / n, -f[2] / n];
@@ -132,7 +113,6 @@ fn wrap(a: f64) -> f64 {
     (a + PI).rem_euclid(2.0 * PI) - PI
 }
 
-/// Flies the synthetic flight with the card's sensor models (seed 1), the given tuning and compass edit.
 fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
     let mut imu = ImuModel::new("imu1", &card.imu1, env, Rng::new(1, 1)).expect("imu1");
     let mut slow = SlowSensors::new(card, env, GNSS_DEFAULT_RATE_HZ, 1).expect("slow sensors");
@@ -141,7 +121,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
     let g = env.gravity.v.expect("g");
     let mut e = Eskf::new(t).expect("eskf");
     let (mut p, mut v, mut yaw) = ([0.0f64; 3], [0.0f64; 3], 0.5f64);
-    let mut q_prev = attitude([0.0; 3], yaw, g);
+    let mut q_prev = attitude_quat([0.0; 3], yaw, g);
     let mut hist = VecDeque::new();
     let mut s = Score::default();
     let (mut tilt2, mut tilt_n) = (0.0, 0u64);
@@ -155,8 +135,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
             v[i] += a[i] * dt;
         }
         yaw += yr * dt;
-        let q = attitude(a, yaw, g);
-        // Body rates from the attitude change over the tick: 2 vec(q_prev^* q) / dt.
+        let q = attitude_quat(a, yaw, g);
         let [w0, x0, y0, z0] = q_prev;
         let [w1, x1, y1, z1] = q;
         let rel = [
@@ -168,11 +147,11 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
         let truth = Truth {
             t_us,
             position_m: p,
-            velocity_ms: v,
-            attitude: q,
+            velocity_mps: v,
+            attitude_quat: q,
             rates_rads: rel.map(|c| 2.0 * c / dt),
-            accel_ms2: a,
-            ang_accel_rads2: [0.0; 3],
+            accel_mps2: a,
+            ang_accel_rad_per_s2: [0.0; 3],
             on_ground: false,
             settling: false,
             reaction: Reaction::default(),
@@ -235,7 +214,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
         }
         if nav.valid.position_ne {
             let o = e.origin().expect("origin with position_ne");
-            let off = ned_from_geo(&origin, o.lat_e7, o.lon_e7, o.alt_mm);
+            let off = ned_from_geo_m(&origin, o.lat_e7, o.lon_e7, o.alt_mm);
             let sig = e.sigmas();
             let pe = [f64::from(nav.position_m[0]) + off[0] - tp[0], f64::from(nav.position_m[1]) + off[1] - tp[1]];
             let ve = [f64::from(nav.velocity_mps[0]) - tv[0], f64::from(nav.velocity_mps[1]) - tv[1]];
@@ -243,8 +222,6 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
             s.ne_valid_s += step_s;
             s.ne_steps += 1;
             s.ne_out3 += u64::from(out);
-            // The slow error of the fix fused at this horizon: the model's state now (the fix of this horizon is made now,
-            // and the error's time constant is 60 s against the 0.43 s delay).
             let slow_e = slow.gnss.slow_m();
             let pe_slow = [pe[0] - slow_e[0], pe[1] - slow_e[1]];
             s.ne_out3_slow += u64::from(
@@ -283,11 +260,6 @@ fn c2_a_disturbed_take_off_spot_gives_no_alignment_and_no_gps_and_its_negative_c
     assert!(off.aligned_before_takeoff && off.hdg_bad_s > 0.0, "negative control: heading valid while wrong");
 }
 
-/// c4, judged by the owner's ruling of 2026-11-21 (decision-nav-eskf-20261120, "Owner's answers, 2026-11-21 (after the
-/// session break)"): the error is taken against truth plus the simulated GNSS's own slow (Gauss-Markov) error at the
-/// measurement's time (`ne_out3_slow`, must be 0), because the filter cannot see its sensor's slow error, as with the
-/// barometer's drift in a2. The raw count against plain truth (`ne_out3`) is printed, not judged. Negative control:
-/// with the GNSS delay 0 the judged count must be greater than 0 (it is 24 826 against 0).
 #[test]
 fn c4_gps_fused_at_its_own_time_stays_within_3_sigma_and_delay_0_fails() {
     let (card, env) = load();
@@ -317,16 +289,12 @@ fn c4_gps_fused_at_its_own_time_stays_within_3_sigma_and_delay_0_fails() {
     );
 }
 
-/// The values after `shadow eskf` on one line, by key.
 fn field(line: &str, key: &str) -> String {
     let kv: Vec<&str> = line.split("shadow eskf").nth(1).expect("shadow line").split_whitespace().collect();
     let i = kv.iter().position(|k| *k == key).unwrap_or_else(|| panic!("{key} in {line}"));
     kv[i + 1].to_string()
 }
 
-/// b2 (the a2 height check, as ruled, on the shadow: `d_max_nodrift` <= D_LIMIT_M), c1 over the suite (no heading
-/// valid while more than 15 deg wrong), I2 (no step with more than one heavy job); b3, the tilt against truth beside
-/// Mahony's, is printed only (B4: no pass mark).
 #[test]
 fn b2_c1_b3_over_the_scenario_suite() {
     let out = env!("CARGO_TARGET_TMPDIR");
@@ -346,7 +314,6 @@ fn b2_c1_b3_over_the_scenario_suite() {
     for job in jobs {
         let o = Command::new(env!("CARGO_BIN_EXE_marv-run")).current_dir(root()).args(common).args(&job).output().expect("marv-run");
         let text = String::from_utf8_lossy(&o.stdout);
-        // alt-hold is a steering scenario with its own verdict (Amendment F, F9; lead 2026-11-21): not judged by b2.
         for line in text.lines().filter(|l| l.contains("shadow eskf") && !l.starts_with("alt-hold-")) {
             runs += 1;
             let num = |k: &str| field(line, k).parse::<f64>().unwrap_or(f64::NAN);

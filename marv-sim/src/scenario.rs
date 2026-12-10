@@ -1,28 +1,26 @@
-//! The scenario file and the spread file. Unknown keys are an error in every table and every row.
 
 use crate::backend::Start;
-use crate::math::{Quat, quat_mul};
+use crate::math::{Quat, quat_mul_quat};
 use crate::payload::Payload;
 use fw_core::rc::Switch3;
 use marv_card::{Card, Env, Range};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
-/// `[scenario] mission` (campaign N2 plumbing).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mission {
     pub at_us: u64,
     pub radius_m: f64,
-    pub return_h: f64,
-    /// TRUE north, east (m from the sim origin) and height above home (m).
-    pub waypoints: Vec<[f64; 3]>,
-    pub limits: (f32, f32),
-    pub upload_limits: (f32, f32),
+    pub return_h_m: f64,
+    pub waypoints_m: Vec<[f64; 3]>,
+    pub alt_min_m: f32,
+    pub alt_max_m: f32,
+    pub upload_alt_min_m: f32,
+    pub upload_alt_max_m: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotors {
-    /// Each rotor at the speed where four of them carry the weight.
     Hover,
     Stopped,
 }
@@ -31,246 +29,198 @@ pub enum Rotors {
 pub struct Scenario {
     pub name: String,
     pub duration_s: f64,
-    /// `[scenario] gnss_rate_hz`: 1, 5 or 10; 5 when not given (the board's default).
     pub gnss_rate_hz: u32,
-    /// `[scenario] mag_expected`: whether the compass sample carries the expected field (`MagSample.expected`); true
-    /// when not given.
     pub mag_expected: bool,
-    /// `[scenario] gnss_velocity`: whether the GNSS sample carries the velocity north, east and down
-    /// (`GnssReading.vel_ned_mm_s`); true when not given.
     pub gnss_velocity: bool,
-    /// `[scenario] baro_motion`: whether the barometer has its motion-related height error (card `baro.motion_*`); true
-    /// when not given.
     pub baro_motion: bool,
     pub position_ned_m: [f64; 3],
-    pub velocity_ned_ms: [f64; 3],
-    /// Body to world `[w, x, y, z]`, from the file's roll, pitch, yaw.
-    pub attitude: Quat,
+    pub velocity_ned_mps: [f64; 3],
+    pub attitude_quat: Quat,
     pub rates_rads: [f64; 3],
     pub rotors: Rotors,
-    /// `[initial] contact`: `Start::Air` ("air", the default) or `Start::Ground` ("ground").
     pub start: Start,
-    /// `[initial] settle_s` (ground contact only, required there): the settle onto the ground plane after a touchdown,
-    /// s (take-off decision, Amendment B6); 0 in the air form.
     pub settle_s: f64,
-    /// The stick script, by time; each row holds until the next. The first row is at 0. Empty in the phase form.
     pub rc_script: Vec<RcRow>,
-    /// `[rc] phase`: each phase starts when the previous one ends. Empty in the script form.
     pub phases: Vec<Phase>,
-    /// `[pilot]`: present exactly when `phases` is not empty.
     pub pilot: Option<PilotParams>,
-    /// `[from_us, to_us)` intervals in which no stick report is made.
     pub rc_lost: Vec<(u64, u64)>,
-    /// `[scenario] rc_source = "receiver"` (N19): stick reports are receiver reports (`RcSource::Receiver`, channel 8 from
-    /// the row or phase `mission`) at 100 reports/s; `"crsf"` (the default): CRSF reports at 250/s as before.
     pub receiver: bool,
-    /// `[scenario] baro_lost = [[from_s, to_s], ...]`: `[from_us, to_us)` intervals in which no barometer sample reaches
-    /// the flight code (the model keeps running).
     pub baro_lost: Vec<(u64, u64)>,
-    /// `[scenario] gnss_lost = [[from_s, to_s], ...]` (G4, diagnostic runs): `[from_us, to_us)` intervals in which no GNSS
-    /// sample reaches the flight code (the model keeps running).
     pub gnss_lost: Vec<(u64, u64)>,
-    /// `[scenario] gnss_hold = [[from_s, to_s], ...]` (G4): in these intervals the samples repeat the last position
-    /// before the interval and report zero speed and velocity (the receiver's low-speed freeze); after it the model's
-    /// true solution returns with the jump.
     pub gnss_hold: Vec<(u64, u64)>,
-    /// `[scenario] mag_fault = { from_s, kind, deg, below_m, axis, rate_dps }` (G4; `rate_dps` HM3b).
     pub mag_fault: Option<MagFault>,
-    /// `[scenario] yaw_inject = { at_s, deg }` (HM3b, decision-heading-monitor H5 (ii)): at scenario time `at_s` (>= 0)
-    /// the filter's yaw is turned by `deg` (yaw + deg) through the firmware's `sim-fault` hook; eskf3 runs only.
     pub yaw_inject: Option<YawInject>,
-    /// `[scenario] yaw_hold = { at_s, deg }` (hands-off campaign, decision-heading-monitor H12 I-H5): from scenario time `at_s`
-    /// on, before every flight step the filter's yaw is set to the truth yaw + `deg` through the firmware's `sim-fault` hook,
-    /// so the error cannot heal; eskf3 runs only.
     pub yaw_hold: Option<YawInject>,
-    /// `[scenario] gnss_jump = { at_s, north_m, east_m }` (hands-off campaign): from scenario time `at_s` on, every GNSS
-    /// position the flight code gets is moved by this many metres (a persistent jump of the reported position).
-    pub gnss_jump: Option<(u64, [f64; 2])>,
-    /// `[scenario] motor_thrust = { at_s, line, scale }` (hands-off campaign): from scenario time `at_s` on, the thrust (and
-    /// the reaction torque) of the rotor on DShot line `line` is scaled by `scale` in the plant.
-    pub motor_thrust: Option<(u64, usize, f64)>,
-    /// `[scenario] push = { from_s, to_s, north_n, east_n }` (hands-off campaign H14): a horizontal world-frame force (N) on the
-    /// vehicle from `from_s` to `to_s`, added to the plant's wrench.
-    pub push: Option<(u64, u64, [f64; 2])>,
-    /// `[scenario] thrust_gain = { from_s, to_s, from, to }` (hands-off campaign N): a scale on all four rotors' thrust (and
-    /// reaction torque), `from` until `from_s`, linear to `to` at `to_s`, `to` after (a constant gain: from = to).
-    pub thrust_gain: Option<(u64, u64, f64, f64)>,
-    /// `[scenario] mission = { at_s, radius_m, return_h, waypoints = [[north_m, east_m, h_m], ...] }` (campaign N2 plumbing): at
-    /// `at_s` the list (the waypoints, TRUE north/east from the sim origin and height above home, then the return item at
-    /// `return_h`) is uploaded to fw_core's mission service on the radio link as the board does; its committed set goes to the
-    /// flight step as the board's target set (with its plan id).
-    /// Campaign mission: `mission` may also be an array of such tables (uploads in time order), each with optional
-    /// `limits = [min, max]` (the GDN_ALT_MIN/MAX in force given to select_targets; default 5, 50) and `upload_limits` (the
-    /// mission service's at upload; default 5, 50).
+    pub gnss_jump: Option<GnssJump>,
+    pub motor_thrust: Option<MotorThrust>,
+    pub push: Option<Push>,
+    pub thrust_gain: Option<ThrustGain>,
     pub mission: Vec<Mission>,
-    /// `[scenario] commands = [{ at_s, cmd, link }, ...]` (N2 plumbing): a station command (`start`, `pause`, `abort`, `land`,
-    /// `return`; link `radio` (default) or `usb`) given to Flight::set_command at the first flight step at or after `at_s`.
-    /// Campaign mission: `after_hold_s` instead of `at_s` times the command from the first HOLD step (the 4th field true).
     pub commands: Vec<(u64, String, bool, bool)>,
-    /// `[scenario] resume = { after_done_s }` or `{ after_start_s }` (campaign mission): the pilot's current lost phase ends
-    /// (stick reports resume with the next phase) that long after AUTO's last waypoint (AUTO -> HOLD at the last index) or
-    /// after the first accepted Start, or (`after_return_s`) after the first RETURN step. (0 done, 1 start, 2 return; us.)
     pub resume: Option<(u8, u64)>,
-    /// `[scenario] battery = { volts = [[t_s, pack_V], ...], cells, low_cell, crt_cell, timer_s, act }` (part 3): the pack voltage,
-    /// linear between rows (the first before, the last after), and the five BATT_* settings (defaults: 4, 3.6, 3.5, 10, 0).
-    /// Without the key: a steady 16.0 V pack (4.0 V per cell) and the defaults.
-    pub battery: (Vec<(u64, f64)>, [f64; 5]),
-    /// `[scenario] station_hb = { from_s, to_s }` (N2 plumbing): the station HEARTBEAT time fed every flight step from `from_s`
-    /// while before `to_s` (Flight::set_last_radio_heartbeat_us); after `to_s` the last time stays (the heartbeat stops).
+    pub battery: Battery,
     pub station_hb: Option<(u64, u64)>,
-    /// `[scenario] gnss_latency_s` (G4): replaces the model's latency (the card's); `None` leaves it.
     pub gnss_latency_s: Option<f64>,
-    /// `[scenario] wind_steps = [[t_s, d_north, d_east, d_down], ...]` (Amendment P, P6 and P7): from scenario time `t_s`
-    /// on, the wind the plant sees is the mean wind plus this delta (m/s), summed over every step whose time has come.
-    pub wind_steps: Vec<(u64, [f64; 3])>,
+    pub wind_steps: Vec<WindStep>,
     pub disturbances: Vec<Disturbance>,
-    /// `[plant]` (plant only; the flight code keeps the compiled card): items, a mass scale and a centre-of-mass shift.
     pub payload: Payload,
-    /// `[hover] ref_n` (N): the seed of the flight code's hover reference (`Flight::set_hover_settings`, source Seed, the
-    /// other settings default), given before the first step; `None` keeps the default reference.
     pub hover_ref_n: Option<f64>,
     pub verdict: Verdict,
 }
 
-/// `[scenario] mag_fault` (G4): what is done to the compass sample the flight code gets, from `from_us` on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GnssJump {
+    pub at_us: u64,
+    pub north_east_m: [f64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorThrust {
+    pub at_us: u64,
+    pub line: usize,
+    pub scale_frac: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Push {
+    pub from_us: u64,
+    pub to_us: u64,
+    pub north_east_n: [f64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrustGain {
+    pub from_us: u64,
+    pub to_us: u64,
+    pub from_ratio: f64,
+    pub to_ratio: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackVolts {
+    pub t_us: u64,
+    pub volts_v: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Battery {
+    pub volts: Vec<PackVolts>,
+    pub config_any: [f64; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindStep {
+    pub t_us: u64,
+    pub delta_ned_mps: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    pub from_s: f64,
+    pub to_s: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MagFault {
-    /// Scenario time; negative reaches into the pre-roll (the run's time before scenario time 0).
     pub from_us: i64,
     pub kind: MagFaultKind,
-    /// `Rotate`: the angle, rad; unused by `Stuck`.
     pub deg_rad: f64,
-    /// `Rotate` only: the field is rotated only while the truth height above the start is below this, m.
     pub below_m: Option<f64>,
-    /// `Rotate` only: the body axis (0 x, 1 y, 2 z) the field is rotated about; z when not given.
     pub axis: usize,
-    /// `Rotate` only (HM3b): a ramp, rad/s (> 0): the angle is `rate x (t - from)`, up to `deg` in size, with `deg`'s
-    /// sign; `None` is the step to `deg` at `from`.
     pub rate_rad_s: Option<f64>,
 }
 
-/// `[scenario] yaw_inject` (HM3b): the time (scenario, us) and the angle (rad) of the filter yaw rotation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct YawInject {
     pub at_us: u64,
-    pub rad: f64,
+    pub yaw_rad: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MagFaultKind {
-    /// The calibrated field vector turned about a body axis by `deg`.
     Rotate,
-    /// The field vector of the first sample at or after `from_us` is repeated; the sample's time and sequence advance.
     Stuck,
 }
 
-/// One row of `[rc] script`. Roll, pitch, yaw -1..1 (right, forward, clockwise +); throttle 0..1; arm = the switch;
-/// `mode` = the channel-6 switch ("low", the default, "middle" or "high").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RcRow {
     pub t_us: u64,
-    pub roll: f32,
-    pub pitch: f32,
-    pub yaw: f32,
-    pub throttle: f32,
+    pub roll_norm: f32,
+    pub pitch_norm: f32,
+    pub yaw_norm: f32,
+    pub throttle_norm: f32,
     pub arm: bool,
     pub mode: Switch3,
-    /// Channel 8, the mission switch, ON (N19 1(2)); false when not given.
     pub mission: bool,
 }
 
-/// `[pilot]`: the sim pilot's limits and gains (decision-sim-takeoff-landing, sections 2 and 10).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PilotParams {
     pub delay_s: f64,
     pub stick_rate_per_s: f64,
     pub ramp_stick_per_s: f64,
     pub airborne_m: f64,
-    pub k_h: f64,
+    pub k_h_per_s: f64,
     pub k_v: f64,
-    pub k_i: f64,
+    pub k_i_per_s: f64,
     pub accel_max_g: f64,
-    pub v_up_ms: f64,
-    pub v_dn_ms: f64,
+    pub v_up_mps: f64,
+    pub v_dn_mps: f64,
     pub xy_k: f64,
-    pub xy_stick_max: f64,
-    /// Integral gain of the drift correction, 1/s^2 (Amendment B2; provisional until the owner approves it).
-    pub xy_ki: f64,
-    /// The documented stick map's top point, x m g (the flight code's cap, mirrored here; never read from it).
+    pub xy_stick_max_norm: f64,
+    pub xy_ki_per_s: f64,
     pub stick_thrust_max_g: f64,
 }
 
-/// How a phase ends. An event is seen through the pilot's delay; `timeout_us` ends the phase as a timeout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PhaseEnd {
     After { us: u64 },
-    /// Height at or above `[pilot] airborne_m`.
     Airborne { timeout_us: u64 },
-    /// Height below `below_m`.
     Below { below_m: f64, timeout_us: u64 },
-    /// The contact flag.
     Landed { timeout_us: u64 },
 }
 
-/// What the pilot does with the throttle in a phase.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Throttle {
-    /// Stick to 0 at the rate limit.
     Zero,
-    /// Throttle stick up from 0 at `ramp_stick_per_s`.
     Ramp,
-    /// Hold this height, m.
-    Height(f64),
-    /// Descend at this speed, m/s.
-    Descend(f64),
-    /// `throttle = <0..1>` (N19 smoke): the stick moves to this value at the rate limit and stays (0.5: the centre).
-    Fixed(f64),
+    Height { height_m: f64 },
+    Descend { descend_mps: f64 },
+    Fixed { throttle_norm: f64 },
 }
 
-/// One row of `[rc] phase`. Roll, pitch and yaw are scripted sticks; `arm = None` keeps the previous phase's switch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Phase {
     pub name: String,
     pub end: PhaseEnd,
     pub arm: Option<bool>,
     pub throttle: Throttle,
-    pub roll: f32,
-    pub pitch: f32,
-    pub yaw: f32,
-    /// `xy = "hold"`: the pilot's drift correction on roll and pitch.
+    pub roll_norm: f32,
+    pub pitch_norm: f32,
+    pub yaw_norm: f32,
     pub xy_hold: bool,
-    /// The channel-6 switch from this phase on; `None` keeps the previous phase's (Low at the start).
     pub mode: Option<Switch3>,
-    /// The mission switch (channel 8) from this phase on; `None` keeps the previous phase's (OFF at the start).
     pub mission: Option<bool>,
-    /// `lost = true` (hands-off campaign N): no stick report reaches the flight code while this phase runs (the pilot flies
-    /// on); the reports resume with the next phase's sticks, arm and switch.
     pub lost: bool,
-    /// `baro_lost = true` / `gnss_lost = true` (hands-off campaign N): from this phase's start to the end of the run no
-    /// barometer / GNSS sample reaches the flight code.
     pub baro_lost: bool,
     pub gnss_lost: bool,
 }
 
-/// A body torque added to the plant's wrench over `[from_us, to_us)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Disturbance {
     pub from_us: u64,
-    /// `u64::MAX` when the file gives no `to_s`.
     pub to_us: u64,
     pub torque_nm: [f64; 3],
 }
 
-/// One stick-sign pulse: the truth axis it must move (0 roll, 1 pitch, 2 yaw) and the sense (+1 up, -1 down).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pulse {
     pub from_s: f64,
     pub to_s: f64,
     pub axis: usize,
-    pub sense: f64,
+    pub sense_norm: f64,
 }
 
-/// `[verdict]`: which check, and its thresholds and times as the file gives them (seconds, degrees, percent).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
     Hover {
@@ -288,7 +238,7 @@ pub enum Verdict {
         yaw_at_s: f64,
         hold_s: f64,
         step_angle_deg: f64,
-        step_yaw_rate_dps: f64,
+        step_yaw_rate_deg_per_s: f64,
         max_rise_s: f64,
         max_overshoot_rp_pct: f64,
         max_overshoot_yaw_pct: f64,
@@ -299,7 +249,7 @@ pub enum Verdict {
         max_off_axis_ratio: f64,
         throttle_from_s: f64,
         throttle_to_s: f64,
-        min_accel_rise_ms2: f64,
+        min_accel_rise_mps2: f64,
     },
     RcLoss {
         on_high_s: f64,
@@ -314,9 +264,8 @@ pub enum Verdict {
         off_s: f64,
         off_bound_s: f64,
     },
-    /// decision-nav-eskf-20261120, Amendment F, F9: altitude hold on ESKF2 (windows, heights and the mode sequence).
     AltHold {
-        windows: Vec<(f64, f64)>,
+        windows: Vec<Window>,
         max_height_error_m: f64,
         max_nav_gap_m: f64,
         climb_from_s: f64,
@@ -328,10 +277,8 @@ pub enum Verdict {
         baro_lost_from_s: f64,
         baro_lost_to_s: f64,
     },
-    /// Amendment P, P7 (PS1): position hold, c1 to c7 over the hold windows. The thresholds are the file's; the tilt
-    /// limit and the ground threshold are the flight code's `Tuning::DEFAULT`.
     PosHold {
-        windows: Vec<(f64, f64)>,
+        windows: Vec<Window>,
         max_arm_to_position_s: f64,
         max_hold_error_m: f64,
         max_nav_gap_m: f64,
@@ -340,35 +287,29 @@ pub enum Verdict {
         modes: Vec<u8>,
         selected: Vec<u8>,
     },
-    /// decision-sim-takeoff-landing, section 3. `airborne_m` is `[pilot] airborne_m`, the verdict's lift-off height.
     TakeoffLand {
         airborne_m: f64,
         arm_bound_s: f64,
         r_stance_m: f64,
-        stance_floor_weight: f64,
+        stance_floor_weight_ratio: f64,
         max_stance_ratio: f64,
         max_light_after_td_s: f64,
         max_peak_height_m: f64,
-        max_peak_climb_ms: f64,
+        max_peak_climb_mps: f64,
         liftoff_window_s: f64,
         max_liftoff_tilt_deg: f64,
         height_band_m: f64,
         max_tilt_deg: f64,
-        max_speed_h_ms: f64,
+        max_speed_h_mps: f64,
         max_nav_gap_deg: f64,
-        max_td_vz_ms: f64,
-        max_td_vh_ms: f64,
+        max_td_vz_mps: f64,
+        max_td_vh_mps: f64,
         max_td_tilt_deg: f64,
-        max_td_rate_dps: f64,
+        max_td_rate_deg_per_s: f64,
         idle_after_s: f64,
         stop_bound_s: f64,
-        hover_trim_tolerance: f64,
+        hover_trim_tolerance_frac: f64,
     },
-    /// Adaptive thrust (the hover reference learned in arm 1, adopted at its disarm, in force in arm 2): the adoption
-    /// count, the adoption's time after the first disarm and the adopted reference against the plant's hover command in
-    /// arm 2 (both only when adoptions are expected), the Altitude-entry excursion of arm 2 against arm 1 (unless
-    /// `entry_compare = false`), the saturated share of airborne time and the height error in the Altitude holds after
-    /// the entry window.
     Adapt {
         adoptions: usize,
         entry_compare: bool,
@@ -378,9 +319,6 @@ pub enum Verdict {
         max_saturated_pct: f64,
         max_height_error_m: f64,
     },
-    /// Heavy-rig gate (the phases `verdict::HEAVY_*`): rate tracking in the roll and pitch doublets, motor headroom in
-    /// the full-stick climb, the hover's steady rate-loop integrator against its limit. The thresholds are the
-    /// verdict's consts; the file gives the windows.
     HeavyRig {
         settle_window_s: f64,
         step_angle_deg: f64,
@@ -389,41 +327,31 @@ pub enum Verdict {
     },
 }
 
-/// One plant point of the spread (decision first-pair 8e). The flight code keeps the compiled card.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
-    pub kf_scale: f64,
-    /// Scales the whole inertia tensor.
-    pub inertia_scale: f64,
-    /// Both motor time constants; `None` keeps the card's.
+    pub kf_scale_ratio: f64,
+    pub inertia_scale_ratio: f64,
     pub lag_s: Option<f64>,
 }
 
-/// One value of the matrix axis "map shape": the plant's level-to-speed map. `None` keeps the card's number.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Map {
-    pub speed_at_level_min: Option<f64>,
+    pub speed_at_level_min_rads: Option<f64>,
 }
 
-/// One value of the axis "air": the plant's linear rotor drag and the wind. `None` keeps the card's or the
-/// environment's number.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Air {
-    pub drag_rotor_linear: Option<f64>,
-    pub wind_ned_ms: Option<[f64; 3]>,
+    pub drag_rotor_linear_meas: Option<f64>,
+    pub wind_ned_mps: Option<[f64; 3]>,
 }
 
-/// One value of the axis "ground": a fixed IMU1 bias (replaces the card's vector) and the ground's roll and pitch
-/// (replaces the scenario's; a ground-start scenario only). `None` keeps the card's or the scenario's.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Ground {
     pub imu1_gyro_bias_rads: Option<[f64; 3]>,
-    pub imu1_accel_bias_ms2: Option<[f64; 3]>,
+    pub imu1_accel_bias_mps2: Option<[f64; 3]>,
     pub roll_pitch_deg: Option<[f64; 2]>,
 }
 
-/// The spread or matrix file: the scenario files (relative to the file) and the axes. A missing axis has one default
-/// value, which changes nothing; `seeds` missing means the runner's `--seed` is the one value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spread {
     pub scenarios: Vec<PathBuf>,
@@ -434,10 +362,8 @@ pub struct Spread {
     pub seeds: Option<Vec<u64>>,
 }
 
-/// One run of the matrix: an index into each axis and the seed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
-    /// `[<scenario>-]p<point>-map<A..>-air<n>-gnd<n>-seed<s>`; the scenario only when the file has more than one.
     pub name: String,
     pub scenario: usize,
     pub point: usize,
@@ -447,7 +373,6 @@ pub struct Cell {
     pub seed: u64,
 }
 
-/// The longest name that still fits, with its prefix, in the log's MSG text (64 bytes).
 const NAME_MAX: usize = 50;
 
 fn table<'a>(root: &'a Table, name: &str, allowed: &[&str]) -> Result<&'a Table, String> {
@@ -468,7 +393,6 @@ pub(crate) fn known_keys(t: &Table, name: &str, allowed: &[&str]) -> Result<(), 
     Ok(())
 }
 
-/// The rows of an array of tables, each checked for unknown keys. A missing key gives an empty list.
 pub(crate) fn rows<'a>(t: &'a Table, name: &str, key: &str, allowed: &[&str]) -> Result<Vec<&'a Table>, String> {
     let Some(v) = t.get(key) else { return Ok(Vec::new()) };
     let label = if name.is_empty() { key.to_string() } else { format!("{name}.{key}") };
@@ -482,18 +406,16 @@ pub(crate) fn rows<'a>(t: &'a Table, name: &str, key: &str, allowed: &[&str]) ->
     Ok(out)
 }
 
-/// Seconds to microseconds; refuses negative times.
 fn micros(t: &Table, table: &str, key: &str) -> Result<u64, String> {
-    let s = scalar(t, table, key)?;
+    let s = scalar_any(t, table, key)?;
     if s < 0.0 {
         return Err(format!("{table}.{key}: must be >= 0"));
     }
     Ok((s * 1e6).round() as u64)
 }
 
-/// A number in `lo..=hi`, as f32.
 fn ranged(t: &Table, table: &str, key: &str, lo: f64, hi: f64) -> Result<f32, String> {
-    let x = scalar(t, table, key)?;
+    let x = scalar_any(t, table, key)?;
     if !(lo..=hi).contains(&x) {
         return Err(format!("{table}.{key}: must be in {lo}..{hi}"));
     }
@@ -511,10 +433,10 @@ fn rc_script(rc: &Table) -> Result<Vec<RcRow>, String> {
         }
         script.push(RcRow {
             t_us,
-            roll: ranged(row, &name, "roll", -1.0, 1.0)?,
-            pitch: ranged(row, &name, "pitch", -1.0, 1.0)?,
-            yaw: ranged(row, &name, "yaw", -1.0, 1.0)?,
-            throttle: ranged(row, &name, "throttle", 0.0, 1.0)?,
+            roll_norm: ranged(row, &name, "roll", -1.0, 1.0)?,
+            pitch_norm: ranged(row, &name, "pitch", -1.0, 1.0)?,
+            yaw_norm: ranged(row, &name, "yaw", -1.0, 1.0)?,
+            throttle_norm: ranged(row, &name, "throttle", 0.0, 1.0)?,
             arm: get(row, &name, "arm")?.as_bool().ok_or(format!("{name}.arm: must be true or false"))?,
             mode: match row.get("mode") {
                 None => Switch3::Low,
@@ -534,7 +456,7 @@ fn rc_script(rc: &Table) -> Result<Vec<RcRow>, String> {
 
 fn pilot(p: &Table) -> Result<PilotParams, String> {
     let f = |key: &str| {
-        let x = scalar(p, "pilot", key)?;
+        let x = scalar_any(p, "pilot", key)?;
         if x < 0.0 {
             return Err(format!("pilot.{key}: must be >= 0"));
         }
@@ -545,15 +467,15 @@ fn pilot(p: &Table) -> Result<PilotParams, String> {
         stick_rate_per_s: f("stick_rate_per_s")?,
         ramp_stick_per_s: f("ramp_stick_per_s")?,
         airborne_m: f("airborne_m")?,
-        k_h: f("k_h")?,
+        k_h_per_s: f("k_h")?,
         k_v: f("k_v")?,
-        k_i: f("k_i")?,
+        k_i_per_s: f("k_i")?,
         accel_max_g: f("accel_max_g")?,
-        v_up_ms: f("v_up_ms")?,
-        v_dn_ms: f("v_dn_ms")?,
+        v_up_mps: f("v_up_ms")?,
+        v_dn_mps: f("v_dn_ms")?,
         xy_k: f("xy_k")?,
-        xy_stick_max: f("xy_stick_max")?,
-        xy_ki: f("xy_ki")?,
+        xy_stick_max_norm: f("xy_stick_max")?,
+        xy_ki_per_s: f("xy_ki")?,
         stick_thrust_max_g: f("stick_thrust_max_g")?,
     })
 }
@@ -596,7 +518,7 @@ fn rc_phases(rc: &Table) -> Result<Vec<Phase>, String> {
                 let timeout_us = micros(row, &at, "timeout_s")?;
                 match e {
                     "airborne" => PhaseEnd::Airborne { timeout_us },
-                    "below" => PhaseEnd::Below { below_m: scalar(row, &at, "below_m")?, timeout_us },
+                    "below" => PhaseEnd::Below { below_m: scalar_any(row, &at, "below_m")?, timeout_us },
                     "landed" => PhaseEnd::Landed { timeout_us },
                     _ => return Err(format!("{at}.event: must be \"airborne\", \"below\" or \"landed\"")),
                 }
@@ -608,12 +530,12 @@ fn rc_phases(rc: &Table) -> Result<Vec<Phase>, String> {
                 Some("zero") => Throttle::Zero,
                 Some("ramp") => Throttle::Ramp,
                 _ => match get(row, &at, "throttle")?.as_float() {
-                    Some(u) if (0.0..=1.0).contains(&u) => Throttle::Fixed(u),
+                    Some(u) if (0.0..=1.0).contains(&u) => Throttle::Fixed { throttle_norm: u },
                     _ => return Err(format!("{at}.throttle: must be \"zero\", \"ramp\" or a number in [0, 1]")),
                 },
             },
-            (false, true, false) => Throttle::Height(scalar(row, &at, "height_m")?),
-            (false, false, true) => Throttle::Descend(scalar(row, &at, "descend_ms")?),
+            (false, true, false) => Throttle::Height { height_m: scalar_any(row, &at, "height_m")? },
+            (false, false, true) => Throttle::Descend { descend_mps: scalar_any(row, &at, "descend_ms")? },
             _ => return Err(format!("{at}: needs exactly one of throttle, height_m, descend_ms")),
         };
         let xy_hold = match row.get("xy") {
@@ -640,7 +562,7 @@ fn rc_phases(rc: &Table) -> Result<Vec<Phase>, String> {
             None => None,
             Some(v) => Some(v.as_bool().ok_or(format!("{at}.mission: must be true or false"))?),
         };
-        phases.push(Phase { name, end, arm, throttle, roll: stick("roll")?, pitch: stick("pitch")?, yaw: stick("yaw")?,
+        phases.push(Phase { name, end, arm, throttle, roll_norm: stick("roll")?, pitch_norm: stick("pitch")?, yaw_norm: stick("yaw")?,
             xy_hold, mode, mission, lost: flag_of(row, &at, "lost")?, baro_lost: flag_of(row, &at, "baro_lost")?,
             gnss_lost: flag_of(row, &at, "gnss_lost")? });
     }
@@ -682,7 +604,7 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             .to_string()),
     };
     known_keys(v, "verdict", &[&["check"], keys].concat())?;
-    let f = |key: &str| scalar(v, "verdict", key);
+    let f = |key: &str| scalar_any(v, "verdict", key);
     Ok(match check {
         "hover" => Verdict::Hover {
             from_s: f("from_s")?,
@@ -699,7 +621,7 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             yaw_at_s: f("yaw_at_s")?,
             hold_s: f("hold_s")?,
             step_angle_deg: f("step_angle_deg")?,
-            step_yaw_rate_dps: f("step_yaw_rate_dps")?,
+            step_yaw_rate_deg_per_s: f("step_yaw_rate_dps")?,
             max_rise_s: f("max_rise_s")?,
             max_overshoot_rp_pct: f("max_overshoot_rp_pct")?,
             max_overshoot_yaw_pct: f("max_overshoot_yaw_pct")?,
@@ -714,11 +636,11 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
                     Some("yaw") => 2,
                     _ => return Err(format!("{name}.axis: must be \"roll\", \"pitch\" or \"yaw\"")),
                 };
-                let sense = scalar(row, &name, "sense")?;
+                let sense = scalar_any(row, &name, "sense")?;
                 if sense != 1.0 && sense != -1.0 {
                     return Err(format!("{name}.sense: must be 1 or -1"));
                 }
-                pulses.push(Pulse { from_s: scalar(row, &name, "from_s")?, to_s: scalar(row, &name, "to_s")?, axis, sense });
+                pulses.push(Pulse { from_s: scalar_any(row, &name, "from_s")?, to_s: scalar_any(row, &name, "to_s")?, axis, sense_norm: sense });
             }
             Verdict::StickSign {
                 pulses,
@@ -726,7 +648,7 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
                 max_off_axis_ratio: f("max_off_axis_ratio")?,
                 throttle_from_s: f("throttle_from_s")?,
                 throttle_to_s: f("throttle_to_s")?,
-                min_accel_rise_ms2: f("min_accel_rise_ms2")?,
+                min_accel_rise_mps2: f("min_accel_rise_ms2")?,
             }
         }
         "alt_hold" => Verdict::AltHold {
@@ -757,27 +679,27 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
                 .get("pilot")
                 .and_then(Value::as_table)
                 .ok_or("verdict.check: \"takeoff_land\" needs [pilot] (airborne_m is the lift-off height)".to_string())
-                .and_then(|p| scalar(p, "pilot", "airborne_m"))?,
+                .and_then(|p| scalar_any(p, "pilot", "airborne_m"))?,
             arm_bound_s: f("arm_bound_s")?,
             r_stance_m: f("r_stance_m")?,
-            stance_floor_weight: f("stance_floor_weight")?,
+            stance_floor_weight_ratio: f("stance_floor_weight")?,
             max_stance_ratio: f("max_stance_ratio")?,
             max_light_after_td_s: f("max_light_after_td_s")?,
             max_peak_height_m: f("max_peak_height_m")?,
-            max_peak_climb_ms: f("max_peak_climb_ms")?,
+            max_peak_climb_mps: f("max_peak_climb_ms")?,
             liftoff_window_s: f("liftoff_window_s")?,
             max_liftoff_tilt_deg: f("max_liftoff_tilt_deg")?,
             height_band_m: f("height_band_m")?,
             max_tilt_deg: f("max_tilt_deg")?,
-            max_speed_h_ms: f("max_speed_h_ms")?,
+            max_speed_h_mps: f("max_speed_h_ms")?,
             max_nav_gap_deg: f("max_nav_gap_deg")?,
-            max_td_vz_ms: f("max_td_vz_ms")?,
-            max_td_vh_ms: f("max_td_vh_ms")?,
+            max_td_vz_mps: f("max_td_vz_ms")?,
+            max_td_vh_mps: f("max_td_vh_ms")?,
             max_td_tilt_deg: f("max_td_tilt_deg")?,
-            max_td_rate_dps: f("max_td_rate_dps")?,
+            max_td_rate_deg_per_s: f("max_td_rate_dps")?,
             idle_after_s: f("idle_after_s")?,
             stop_bound_s: f("stop_bound_s")?,
-            hover_trim_tolerance: f("hover_trim_tolerance")?,
+            hover_trim_tolerance_frac: f("hover_trim_tolerance")?,
         },
         "adapt" => Verdict::Adapt {
             adoptions: match f("adoptions")? {
@@ -825,26 +747,23 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
     })
 }
 
-/// A list of `[from_s, to_s]` pairs, 0 <= from_s < to_s.
-fn pairs(t: &Table, table: &str, key: &str) -> Result<Vec<(f64, f64)>, String> {
+fn pairs(t: &Table, table: &str, key: &str) -> Result<Vec<Window>, String> {
     let bad = || format!("{table}.{key}: must be a list of [from_s, to_s] pairs, 0 <= from_s < to_s");
     let mut out = Vec::new();
     for pair in get(t, table, key)?.as_array().ok_or_else(bad)? {
         match pair.as_array().map(|p| p.iter().map(number).collect::<Vec<_>>()).as_deref() {
-            Some([Some(from), Some(to)]) if *from >= 0.0 && from < to => out.push((*from, *to)),
+            Some([Some(from), Some(to)]) if *from >= 0.0 && from < to => out.push(Window { from_s: *from, to_s: *to }),
             _ => return Err(bad()),
         }
     }
     Ok(out)
 }
 
-/// A list of numbers.
 fn numbers(t: &Table, table: &str, key: &str) -> Result<Vec<f64>, String> {
     let bad = || format!("{table}.{key}: must be a list of numbers");
     get(t, table, key)?.as_array().ok_or_else(bad)?.iter().map(|v| number(v).ok_or_else(bad)).collect()
 }
 
-/// A list of mode codes, 1 Angle, 2 Altitude, 3 Position.
 fn codes(t: &Table, table: &str, key: &str) -> Result<Vec<u8>, String> {
     let bad = || format!("{table}.{key}: must be a list of mode codes 1, 2 or 3");
     let list = get(t, table, key)?.as_array().ok_or_else(bad)?;
@@ -863,11 +782,11 @@ fn get<'a>(t: &'a Table, table: &str, key: &str) -> Result<&'a Value, String> {
     t.get(key).ok_or_else(|| format!("{table}.{key}: missing"))
 }
 
-pub(crate) fn scalar(t: &Table, table: &str, key: &str) -> Result<f64, String> {
+pub(crate) fn scalar_any(t: &Table, table: &str, key: &str) -> Result<f64, String> {
     number(get(t, table, key)?).ok_or_else(|| format!("{table}.{key}: must be a number"))
 }
 
-pub(crate) fn vec3(t: &Table, table: &str, key: &str) -> Result<[f64; 3], String> {
+pub(crate) fn vec3_any(t: &Table, table: &str, key: &str) -> Result<[f64; 3], String> {
     let bad = || format!("{table}.{key}: must be three numbers");
     let a = get(t, table, key)?.as_array().ok_or_else(bad)?;
     if a.len() != 3 {
@@ -880,13 +799,12 @@ pub(crate) fn vec3(t: &Table, table: &str, key: &str) -> Result<[f64; 3], String
     ])
 }
 
-/// Yaw, then pitch, then roll (conventions 7c): `q = qz(yaw) * qy(pitch) * qx(roll)`, with `w >= 0`.
 fn quat_from_euler_deg(roll_pitch_yaw: [f64; 3]) -> Quat {
     let [roll, pitch, yaw] = roll_pitch_yaw.map(|d| d.to_radians() * 0.5);
     let qx = [roll.cos(), roll.sin(), 0.0, 0.0];
     let qy = [pitch.cos(), 0.0, pitch.sin(), 0.0];
     let qz = [yaw.cos(), 0.0, 0.0, yaw.sin()];
-    let q = quat_mul(qz, quat_mul(qy, qx));
+    let q = quat_mul_quat(qz, quat_mul_quat(qy, qx));
     let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
     q.map(|x| sign * x)
 }
@@ -913,7 +831,6 @@ impl Scenario {
             Some(Value::String(c)) if c == "air_over_ground" => false,
             Some(_) => return Err("initial.contact: must be \"air\", \"air_over_ground\" or \"ground\"".to_string()),
         };
-        // Hands-off campaign: an air start with the ground plane at down = 0 under it (`Start::AirOverGround`).
         let over = root.get("initial").and_then(Value::as_table).and_then(|i| i.get("contact")).and_then(Value::as_str) == Some("air_over_ground");
         let i = if ground {
             table(&root, "initial", &["contact", "ground_roll_pitch_deg", "yaw_deg", "rotors", "settle_s"])?
@@ -929,11 +846,11 @@ impl Scenario {
             Value::String(n) if !n.is_empty() && n.len() <= NAME_MAX => n.clone(),
             _ => return Err(format!("scenario.name: must be a string of 1 to {NAME_MAX} bytes")),
         };
-        let duration_s = scalar(s, "scenario", "duration_s")?;
+        let duration_s = scalar_any(s, "scenario", "duration_s")?;
         if duration_s <= 0.0 {
             return Err("scenario.duration_s: must be > 0".to_string());
         }
-        let gnss_rate_hz = match optional_scalar(s, "scenario", "gnss_rate_hz")? {
+        let gnss_rate_hz = match optional_scalar_any(s, "scenario", "gnss_rate_hz")? {
             None => crate::slow_sensors::GNSS_DEFAULT_RATE_HZ,
             Some(r) if crate::slow_sensors::GNSS_RATES_HZ.iter().any(|&x| f64::from(x) == r) => r as u32,
             Some(_) => return Err("scenario.gnss_rate_hz: must be 1, 5 or 10".to_string()),
@@ -974,7 +891,7 @@ impl Scenario {
             None => Vec::new(),
             Some(_) => pairs(s, "scenario", "baro_lost")?
                 .into_iter()
-                .map(|(from, to)| ((from * 1e6).round() as u64, (to * 1e6).round() as u64))
+                .map(|Window { from_s: from, to_s: to }| ((from * 1e6).round() as u64, (to * 1e6).round() as u64))
                 .collect(),
         };
         let intervals = |key: &str| -> Result<Vec<(u64, u64)>, String> {
@@ -982,13 +899,13 @@ impl Scenario {
                 None => Ok(Vec::new()),
                 Some(_) => Ok(pairs(s, "scenario", key)?
                     .into_iter()
-                    .map(|(from, to)| ((from * 1e6).round() as u64, (to * 1e6).round() as u64))
+                    .map(|Window { from_s: from, to_s: to }| ((from * 1e6).round() as u64, (to * 1e6).round() as u64))
                     .collect()),
             }
         };
         let gnss_lost = intervals("gnss_lost")?;
         let gnss_hold = intervals("gnss_hold")?;
-        let gnss_latency_s = optional_scalar(s, "scenario", "gnss_latency_s")?;
+        let gnss_latency_s = optional_scalar_any(s, "scenario", "gnss_latency_s")?;
         if gnss_latency_s.is_some_and(|l| !(0.0..=1.0).contains(&l)) {
             return Err("scenario.gnss_latency_s: must be in [0, 1] s".to_string());
         }
@@ -1003,7 +920,7 @@ impl Scenario {
                     if *t < 0.0 {
                         return Err(bad());
                     }
-                    out.push(((t * 1e6).round() as u64, [*n, *e, *d]));
+                    out.push(WindStep { t_us: (t * 1e6).round() as u64, delta_ned_mps: [*n, *e, *d] });
                 }
                 out
             }
@@ -1017,15 +934,15 @@ impl Scenario {
                     Some("stuck") => MagFaultKind::Stuck,
                     _ => return Err("scenario.mag_fault.kind: must be \"rotate\" or \"stuck\"".to_string()),
                 };
-                let from_s = scalar(t, "scenario.mag_fault", "from_s")?;
-                let deg = if kind == MagFaultKind::Rotate { scalar(t, "scenario.mag_fault", "deg")? } else { 0.0 };
+                let from_s = scalar_any(t, "scenario.mag_fault", "from_s")?;
+                let deg = if kind == MagFaultKind::Rotate { scalar_any(t, "scenario.mag_fault", "deg")? } else { 0.0 };
                 let axis = match t.get("axis").map(Value::as_str) {
                     None | Some(Some("z")) => 2,
                     Some(Some("x")) => 0,
                     Some(Some("y")) => 1,
                     _ => return Err("scenario.mag_fault.axis: must be \"x\", \"y\" or \"z\"".to_string()),
                 };
-                let rate_dps = optional_scalar(t, "scenario.mag_fault", "rate_dps")?;
+                let rate_dps = optional_scalar_any(t, "scenario.mag_fault", "rate_dps")?;
                 if rate_dps.is_some_and(|r| kind != MagFaultKind::Rotate || !(r.is_finite() && r > 0.0)) {
                     return Err("scenario.mag_fault.rate_dps: only with kind \"rotate\", and > 0".to_string());
                 }
@@ -1033,7 +950,7 @@ impl Scenario {
                     from_us: (from_s * 1e6).round() as i64,
                     kind,
                     deg_rad: deg.to_radians(),
-                    below_m: optional_scalar(t, "scenario.mag_fault", "below_m")?,
+                    below_m: optional_scalar_any(t, "scenario.mag_fault", "below_m")?,
                     axis,
                     rate_rad_s: rate_dps.map(f64::to_radians),
                 })
@@ -1044,12 +961,12 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.yaw_inject", &["at_s", "deg"])?;
-                let at_s = scalar(t, "scenario.yaw_inject", "at_s")?;
-                let deg = scalar(t, "scenario.yaw_inject", "deg")?;
+                let at_s = scalar_any(t, "scenario.yaw_inject", "at_s")?;
+                let deg = scalar_any(t, "scenario.yaw_inject", "deg")?;
                 if !(at_s.is_finite() && at_s >= 0.0 && deg.is_finite()) {
                     return Err("scenario.yaw_inject: at_s must be >= 0 and deg finite".to_string());
                 }
-                Some(YawInject { at_us: (at_s * 1e6).round() as u64, rad: deg.to_radians() })
+                Some(YawInject { at_us: (at_s * 1e6).round() as u64, yaw_rad: deg.to_radians() })
             }
             Some(_) => return Err("scenario.yaw_inject: must be an inline table".to_string()),
         };
@@ -1057,12 +974,12 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.yaw_hold", &["at_s", "deg"])?;
-                let at_s = scalar(t, "scenario.yaw_hold", "at_s")?;
-                let deg = scalar(t, "scenario.yaw_hold", "deg")?;
+                let at_s = scalar_any(t, "scenario.yaw_hold", "at_s")?;
+                let deg = scalar_any(t, "scenario.yaw_hold", "deg")?;
                 if !(at_s.is_finite() && at_s >= 0.0 && deg.is_finite()) {
                     return Err("scenario.yaw_hold: at_s must be >= 0 and deg finite".to_string());
                 }
-                Some(YawInject { at_us: (at_s * 1e6).round() as u64, rad: deg.to_radians() })
+                Some(YawInject { at_us: (at_s * 1e6).round() as u64, yaw_rad: deg.to_radians() })
             }
             Some(_) => return Err("scenario.yaw_hold: must be an inline table".to_string()),
         };
@@ -1070,12 +987,12 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.gnss_jump", &["at_s", "north_m", "east_m"])?;
-                let at_s = scalar(t, "scenario.gnss_jump", "at_s")?;
-                let (n, e) = (scalar(t, "scenario.gnss_jump", "north_m")?, scalar(t, "scenario.gnss_jump", "east_m")?);
+                let at_s = scalar_any(t, "scenario.gnss_jump", "at_s")?;
+                let (n, e) = (scalar_any(t, "scenario.gnss_jump", "north_m")?, scalar_any(t, "scenario.gnss_jump", "east_m")?);
                 if !(at_s.is_finite() && at_s >= 0.0 && n.is_finite() && e.is_finite()) {
                     return Err("scenario.gnss_jump: at_s must be >= 0 and the metres finite".to_string());
                 }
-                Some(((at_s * 1e6).round() as u64, [n, e]))
+                Some(GnssJump { at_us: (at_s * 1e6).round() as u64, north_east_m: [n, e] })
             }
             Some(_) => return Err("scenario.gnss_jump: must be an inline table".to_string()),
         };
@@ -1083,13 +1000,13 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.motor_thrust", &["at_s", "line", "scale"])?;
-                let at_s = scalar(t, "scenario.motor_thrust", "at_s")?;
-                let line = scalar(t, "scenario.motor_thrust", "line")?;
-                let scale = scalar(t, "scenario.motor_thrust", "scale")?;
+                let at_s = scalar_any(t, "scenario.motor_thrust", "at_s")?;
+                let line = scalar_any(t, "scenario.motor_thrust", "line")?;
+                let scale = scalar_any(t, "scenario.motor_thrust", "scale")?;
                 if !(at_s.is_finite() && at_s >= 0.0 && [0.0, 1.0, 2.0, 3.0].contains(&line) && (0.0..=1.0).contains(&scale)) {
                     return Err("scenario.motor_thrust: at_s >= 0, line 0 to 3, scale 0 to 1".to_string());
                 }
-                Some(((at_s * 1e6).round() as u64, line as usize, scale))
+                Some(MotorThrust { at_us: (at_s * 1e6).round() as u64, line: line as usize, scale_frac: scale })
             }
             Some(_) => return Err("scenario.motor_thrust: must be an inline table".to_string()),
         };
@@ -1097,12 +1014,12 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.push", &["from_s", "to_s", "north_n", "east_n"])?;
-                let (a, b) = (scalar(t, "scenario.push", "from_s")?, scalar(t, "scenario.push", "to_s")?);
-                let (n, e) = (scalar(t, "scenario.push", "north_n")?, scalar(t, "scenario.push", "east_n")?);
+                let (a, b) = (scalar_any(t, "scenario.push", "from_s")?, scalar_any(t, "scenario.push", "to_s")?);
+                let (n, e) = (scalar_any(t, "scenario.push", "north_n")?, scalar_any(t, "scenario.push", "east_n")?);
                 if !(a.is_finite() && b.is_finite() && a >= 0.0 && b > a && n.is_finite() && e.is_finite()) {
                     return Err("scenario.push: 0 <= from_s < to_s and finite forces".to_string());
                 }
-                Some(((a * 1e6).round() as u64, (b * 1e6).round() as u64, [n, e]))
+                Some(Push { from_us: (a * 1e6).round() as u64, to_us: (b * 1e6).round() as u64, north_east_n: [n, e] })
             }
             Some(_) => return Err("scenario.push: must be an inline table".to_string()),
         };
@@ -1110,12 +1027,12 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.thrust_gain", &["from_s", "to_s", "from", "to"])?;
-                let (a, b) = (scalar(t, "scenario.thrust_gain", "from_s")?, scalar(t, "scenario.thrust_gain", "to_s")?);
-                let (g0, g1) = (scalar(t, "scenario.thrust_gain", "from")?, scalar(t, "scenario.thrust_gain", "to")?);
+                let (a, b) = (scalar_any(t, "scenario.thrust_gain", "from_s")?, scalar_any(t, "scenario.thrust_gain", "to_s")?);
+                let (g0, g1) = (scalar_any(t, "scenario.thrust_gain", "from")?, scalar_any(t, "scenario.thrust_gain", "to")?);
                 if !(a.is_finite() && b.is_finite() && a >= 0.0 && b > a && g0 > 0.0 && g0 <= 2.0 && g1 > 0.0 && g1 <= 2.0) {
                     return Err("scenario.thrust_gain: 0 <= from_s < to_s, gains in (0, 2]".to_string());
                 }
-                Some(((a * 1e6).round() as u64, (b * 1e6).round() as u64, g0, g1))
+                Some(ThrustGain { from_us: (a * 1e6).round() as u64, to_us: (b * 1e6).round() as u64, from_ratio: g0, to_ratio: g1 })
             }
             Some(_) => return Err("scenario.thrust_gain: must be an inline table".to_string()),
         };
@@ -1128,9 +1045,9 @@ impl Scenario {
         let secs = |v: f64| (v * 1e6).round() as u64;
         let one = |t: &Table| -> Result<Mission, String> {
             known_keys(t, "scenario.mission", &["at_s", "radius_m", "return_h", "waypoints", "limits", "upload_limits"])?;
-            let at = scalar(t, "scenario.mission", "at_s")?;
-            let radius_m = scalar(t, "scenario.mission", "radius_m")?;
-            let return_h = scalar(t, "scenario.mission", "return_h")?;
+            let at = scalar_any(t, "scenario.mission", "at_s")?;
+            let radius_m = scalar_any(t, "scenario.mission", "radius_m")?;
+            let return_h = scalar_any(t, "scenario.mission", "return_h")?;
             let bad = || "scenario.mission.waypoints: 1 to 15 rows of [north_m, east_m, h_m]".to_string();
             let a = get(t, "scenario.mission", "waypoints")?.as_array().ok_or_else(bad)?;
             let mut waypoints = Vec::new();
@@ -1151,7 +1068,9 @@ impl Scenario {
                     }
                 }
             };
-            Ok(Mission { at_us: secs(at), radius_m, return_h, waypoints, limits: pair("limits")?, upload_limits: pair("upload_limits")? })
+            let (alt_min_m, alt_max_m) = pair("limits")?;
+            let (upload_alt_min_m, upload_alt_max_m) = pair("upload_limits")?;
+            Ok(Mission { at_us: secs(at), radius_m, return_h_m: return_h, waypoints_m: waypoints, alt_min_m, alt_max_m, upload_alt_min_m, upload_alt_max_m })
         };
         let mut mission = Vec::new();
         match s.get("mission") {
@@ -1178,7 +1097,7 @@ impl Scenario {
                     _ => return Err(bad()),
                 };
                 let rel = t.contains_key("after_hold_s");
-                let at = scalar(t, "scenario.commands", if rel { "after_hold_s" } else { "at_s" })?;
+                let at = scalar_any(t, "scenario.commands", if rel { "after_hold_s" } else { "at_s" })?;
                 commands.push((secs(at), cmd.to_string(), radio, rel));
             }
         }
@@ -1186,7 +1105,7 @@ impl Scenario {
             None => None,
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.station_hb", &["from_s", "to_s"])?;
-                let (a, b) = (scalar(t, "scenario.station_hb", "from_s")?, scalar(t, "scenario.station_hb", "to_s")?);
+                let (a, b) = (scalar_any(t, "scenario.station_hb", "from_s")?, scalar_any(t, "scenario.station_hb", "to_s")?);
                 if !(a >= 0.0 && b > a) {
                     return Err("scenario.station_hb: 0 <= from_s < to_s".to_string());
                 }
@@ -1199,32 +1118,32 @@ impl Scenario {
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.resume", &["after_done_s", "after_start_s", "after_return_s"])?;
                 if t.contains_key("after_return_s") {
-                    Some((2, secs(scalar(t, "scenario.resume", "after_return_s")?)))
+                    Some((2, secs(scalar_any(t, "scenario.resume", "after_return_s")?)))
                 } else if t.contains_key("after_done_s") {
-                    Some((0, secs(scalar(t, "scenario.resume", "after_done_s")?)))
+                    Some((0, secs(scalar_any(t, "scenario.resume", "after_done_s")?)))
                 } else {
-                    Some((1, secs(scalar(t, "scenario.resume", "after_start_s")?)))
+                    Some((1, secs(scalar_any(t, "scenario.resume", "after_start_s")?)))
                 }
             }
             Some(_) => return Err("scenario.resume: an inline table".to_string()),
         };
         let battery = match s.get("battery") {
-            None => (vec![(0, 16.0)], [4.0, 3.6, 3.5, 10.0, 0.0]),
+            None => Battery { volts: vec![PackVolts { t_us: 0, volts_v: 16.0 }], config_any: [4.0, 3.6, 3.5, 10.0, 0.0] },
             Some(Value::Table(t)) => {
                 known_keys(t, "scenario.battery", &["volts", "cells", "low_cell", "crt_cell", "timer_s", "act"])?;
                 let bad = || "scenario.battery.volts: rows of [t_s, pack_V]".to_string();
                 let mut v = Vec::new();
                 for r in get(t, "scenario.battery", "volts")?.as_array().ok_or_else(bad)? {
                     let r = r.as_array().filter(|r| r.len() == 2).ok_or_else(bad)?;
-                    v.push((secs(number(&r[0]).ok_or_else(bad)?), number(&r[1]).ok_or_else(bad)?));
+                    v.push(PackVolts { t_us: secs(number(&r[0]).ok_or_else(bad)?), volts_v: number(&r[1]).ok_or_else(bad)? });
                 }
                 if v.is_empty() { return Err(bad()); }
                 let d = [4.0, 3.6, 3.5, 10.0, 0.0];
                 let mut c = d;
                 for (i, k) in ["cells", "low_cell", "crt_cell", "timer_s", "act"].iter().enumerate() {
-                    if t.contains_key(*k) { c[i] = scalar(t, "scenario.battery", k)?; }
+                    if t.contains_key(*k) { c[i] = scalar_any(t, "scenario.battery", k)?; }
                 }
-                (v, c)
+                Battery { volts: v, config_any: c }
             }
             Some(_) => return Err("scenario.battery: an inline table".to_string()),
         };
@@ -1232,10 +1151,10 @@ impl Scenario {
         for (i, row) in rows(&root, "", "disturbance", &["from_s", "to_s", "torque_nm"])?.into_iter().enumerate() {
             let name = format!("disturbance[{i}]");
             let to_us = if row.contains_key("to_s") { micros(row, &name, "to_s")? } else { u64::MAX };
-            disturbances.push(Disturbance { from_us: micros(row, &name, "from_s")?, to_us, torque_nm: vec3(row, &name, "torque_nm")? });
+            disturbances.push(Disturbance { from_us: micros(row, &name, "from_s")?, to_us, torque_nm: vec3_any(row, &name, "torque_nm")? });
         }
         let settle_s = if ground || over {
-            let x = scalar(i, "initial", "settle_s")?;
+            let x = scalar_any(i, "initial", "settle_s")?;
             if x < 0.0 {
                 return Err("initial.settle_s: must be >= 0".to_string());
             }
@@ -1243,20 +1162,20 @@ impl Scenario {
         } else {
             0.0
         };
-        let (position_ned_m, velocity_ned_ms, attitude, rates_rads, start) = if ground {
+        let (position_ned_m, velocity_ned_mps, attitude_quat, rates_rads, start) = if ground {
             let bad = || "initial.ground_roll_pitch_deg: must be two numbers".to_string();
             let a = get(i, "initial", "ground_roll_pitch_deg")?.as_array().ok_or_else(bad)?;
             let [r, p] = a.as_slice() else { return Err(bad()) };
             let (r, p) = (number(r).ok_or_else(bad)?, number(p).ok_or_else(bad)?);
-            let yaw = scalar(i, "initial", "yaw_deg")?;
+            let yaw = scalar_any(i, "initial", "yaw_deg")?;
             let start = Start::Ground { roll_pitch_rad: [r.to_radians(), p.to_radians()], yaw_rad: yaw.to_radians() };
             ([0.0; 3], [0.0; 3], quat_from_euler_deg([r, p, yaw]), [0.0; 3], start)
         } else {
             (
-                vec3(i, "initial", "position_ned_m")?,
-                vec3(i, "initial", "velocity_ned_ms")?,
-                quat_from_euler_deg(vec3(i, "initial", "roll_pitch_yaw_deg")?),
-                vec3(i, "initial", "rates_rads")?,
+                vec3_any(i, "initial", "position_ned_m")?,
+                vec3_any(i, "initial", "velocity_ned_ms")?,
+                quat_from_euler_deg(vec3_any(i, "initial", "roll_pitch_yaw_deg")?),
+                vec3_any(i, "initial", "rates_rads")?,
                 if over { Start::AirOverGround } else { Start::Air },
             )
         };
@@ -1268,8 +1187,8 @@ impl Scenario {
             gnss_velocity,
             baro_motion,
             position_ned_m,
-            velocity_ned_ms,
-            attitude,
+            velocity_ned_mps,
+            attitude_quat,
             rates_rads,
             rotors,
             start,
@@ -1306,7 +1225,7 @@ impl Scenario {
                 None => None,
                 Some(Value::Table(t)) => {
                     known_keys(t, "hover", &["ref_n"])?;
-                    let r = optional_scalar(t, "hover", "ref_n")?;
+                    let r = optional_scalar_any(t, "hover", "ref_n")?;
                     if r.is_some_and(|r| r <= 0.0) {
                         return Err("hover.ref_n: must be > 0".to_string());
                     }
@@ -1320,46 +1239,42 @@ impl Scenario {
 }
 
 impl Point {
-    /// `"<kf_scale>,<inertia_scale>,<lag_s or ->"`, as `--point` takes it.
     pub fn parse(text: &str) -> Result<Point, String> {
         let bad = || format!("--point {text}: must be \"<kf_scale>,<inertia_scale>,<lag_s or ->\"");
         let parts: Vec<&str> = text.split(',').map(str::trim).collect();
         let [kf, inertia, lag] = parts.as_slice() else { return Err(bad()) };
         let num = |s: &str| s.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(bad);
         let lag_s = if *lag == "-" { None } else { Some(num(lag)?) };
-        Ok(Point { kf_scale: num(kf)?, inertia_scale: num(inertia)?, lag_s })
+        Ok(Point { kf_scale_ratio: num(kf)?, inertia_scale_ratio: num(inertia)?, lag_s })
     }
 
-    /// For the log and the table.
     pub fn text(&self) -> String {
         let lag = self.lag_s.map_or("card".to_string(), |l| format!("{l:.3}"));
-        format!("kF x{} J x{} lag {lag}", self.kf_scale, self.inertia_scale)
+        format!("kF x{} J x{} lag {lag}", self.kf_scale_ratio, self.inertia_scale_ratio)
     }
 }
 
 impl Map {
-    /// For the log and the table.
     pub fn text(&self) -> String {
-        self.speed_at_level_min.map_or("card".to_string(), |w| format!("speed_at_level_min {w} rad/s"))
+        self.speed_at_level_min_rads.map_or("card".to_string(), |w| format!("speed_at_level_min {w} rad/s"))
     }
 }
 
 impl Air {
     pub fn text(&self) -> String {
-        let drag = self.drag_rotor_linear.map_or("card".to_string(), |d| format!("{d}"));
-        let wind = self.wind_ned_ms.map_or("env".to_string(), |w| format!("{w:?}"));
+        let drag = self.drag_rotor_linear_meas.map_or("card".to_string(), |d| format!("{d}"));
+        let wind = self.wind_ned_mps.map_or("env".to_string(), |w| format!("{w:?}"));
         format!("drag {drag} wind_ned {wind}")
     }
 }
 
 impl Ground {
-    /// One piece of text per thing it changes; none when it changes nothing.
     pub fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(b) = self.imu1_gyro_bias_rads {
             parts.push(format!("imu1 gyro_bias {b:?} rad/s"));
         }
-        if let Some(b) = self.imu1_accel_bias_ms2 {
+        if let Some(b) = self.imu1_accel_bias_mps2 {
             parts.push(format!("imu1 accel_bias {b:?} m/s^2"));
         }
         if let Some([r, p]) = self.roll_pitch_deg {
@@ -1369,10 +1284,8 @@ impl Ground {
     }
 }
 
-/// Relative slack for a value that sits on the edge of a range (0.7 against 1 - 30 / 100).
 const EDGE: f64 = 1e-9;
 
-/// The numeric interval of a record's range. `range = "ask"` and no range have none: there is nothing to leave.
 fn interval(v: Option<f64>, range: &Option<Range>) -> Option<(f64, f64)> {
     match *range {
         Some(Range::Abs(lo, hi)) => Some((lo, hi)),
@@ -1385,7 +1298,6 @@ fn interval(v: Option<f64>, range: &Option<Range>) -> Option<(f64, f64)> {
     }
 }
 
-/// `Some(text)` when `x` lies outside the numeric range of the card number `key`.
 fn outside(key: &str, unit: &str, x: f64, v: Option<f64>, range: &Option<Range>) -> Option<String> {
     let (lo, hi) = interval(v, range)?;
     let slack = EDGE * lo.abs().max(hi.abs());
@@ -1393,23 +1305,22 @@ fn outside(key: &str, unit: &str, x: f64, v: Option<f64>, range: &Option<Range>)
         .then(|| format!("{key} = {x} {unit} is outside its card range [{lo}, {hi}] {unit}"))
 }
 
-pub(crate) fn optional_scalar(t: &Table, table: &str, key: &str) -> Result<Option<f64>, String> {
-    if t.contains_key(key) { scalar(t, table, key).map(Some) } else { Ok(None) }
+pub(crate) fn optional_scalar_any(t: &Table, table: &str, key: &str) -> Result<Option<f64>, String> {
+    if t.contains_key(key) { scalar_any(t, table, key).map(Some) } else { Ok(None) }
 }
 
-pub(crate) fn optional_vec3(t: &Table, table: &str, key: &str) -> Result<Option<[f64; 3]>, String> {
-    if t.contains_key(key) { vec3(t, table, key).map(Some) } else { Ok(None) }
+pub(crate) fn optional_vec3_any(t: &Table, table: &str, key: &str) -> Result<Option<[f64; 3]>, String> {
+    if t.contains_key(key) { vec3_any(t, table, key).map(Some) } else { Ok(None) }
 }
 
 impl Scenario {
-    /// The same scenario on a ground of this roll and pitch (deg); an error unless it starts held on the ground.
     pub fn on_slope(mut self, roll_pitch_deg: [f64; 2]) -> Result<Scenario, String> {
         let Start::Ground { yaw_rad, .. } = self.start else {
             return Err(format!("scenario {}: a ground slope needs [initial] contact = \"ground\"", self.name));
         };
         let [r, p] = roll_pitch_deg;
         self.start = Start::Ground { roll_pitch_rad: [r.to_radians(), p.to_radians()], yaw_rad };
-        self.attitude = quat_from_euler_deg([r, p, yaw_rad.to_degrees()]);
+        self.attitude_quat = quat_from_euler_deg([r, p, yaw_rad.to_degrees()]);
         Ok(self)
     }
 }
@@ -1430,10 +1341,10 @@ impl Spread {
         let mut points = Vec::new();
         for (i, row) in rows(&root, "spread", "points", &["kf_scale", "inertia_scale", "lag_s"]).map_err(at)?.into_iter().enumerate() {
             let name = format!("points[{i}]");
-            let lag_s = if row.contains_key("lag_s") { Some(scalar(row, &name, "lag_s").map_err(at)?) } else { None };
+            let lag_s = if row.contains_key("lag_s") { Some(scalar_any(row, &name, "lag_s").map_err(at)?) } else { None };
             points.push(Point {
-                kf_scale: scalar(row, &name, "kf_scale").map_err(at)?,
-                inertia_scale: scalar(row, &name, "inertia_scale").map_err(at)?,
+                kf_scale_ratio: scalar_any(row, &name, "kf_scale").map_err(at)?,
+                inertia_scale_ratio: scalar_any(row, &name, "inertia_scale").map_err(at)?,
                 lag_s,
             });
         }
@@ -1444,14 +1355,14 @@ impl Spread {
         let mut maps = Vec::new();
         for (i, row) in rows(&root, "spread", "maps", &["speed_at_level_min"]).map_err(at)?.into_iter().enumerate() {
             let name = format!("maps[{i}]");
-            maps.push(Map { speed_at_level_min: optional_scalar(row, &name, "speed_at_level_min").map_err(at)? });
+            maps.push(Map { speed_at_level_min_rads: optional_scalar_any(row, &name, "speed_at_level_min").map_err(at)? });
         }
         let mut air = Vec::new();
         for (i, row) in rows(&root, "spread", "air", &["drag", "wind_ned"]).map_err(at)?.into_iter().enumerate() {
             let name = format!("air[{i}]");
             air.push(Air {
-                drag_rotor_linear: optional_scalar(row, &name, "drag").map_err(at)?,
-                wind_ned_ms: optional_vec3(row, &name, "wind_ned").map_err(at)?,
+                drag_rotor_linear_meas: optional_scalar_any(row, &name, "drag").map_err(at)?,
+                wind_ned_mps: optional_vec3_any(row, &name, "wind_ned").map_err(at)?,
             });
         }
         let mut ground = Vec::new();
@@ -1469,8 +1380,8 @@ impl Spread {
                 },
             };
             ground.push(Ground {
-                imu1_gyro_bias_rads: optional_vec3(row, &name, "imu1_gyro_bias_rads").map_err(at)?,
-                imu1_accel_bias_ms2: optional_vec3(row, &name, "imu1_accel_bias_ms2").map_err(at)?,
+                imu1_gyro_bias_rads: optional_vec3_any(row, &name, "imu1_gyro_bias_rads").map_err(at)?,
+                imu1_accel_bias_mps2: optional_vec3_any(row, &name, "imu1_accel_bias_ms2").map_err(at)?,
                 roll_pitch_deg,
             });
         }
@@ -1509,8 +1420,6 @@ impl Spread {
         Ok(Spread { scenarios, points, maps, air, ground, seeds })
     }
 
-    /// Every cell, scenarios outermost, seeds innermost. `scenario_names` are the loaded scenarios' names, in the
-    /// file's order. `default_seed` is `--seed`: needed when the file has no `seeds` axis, refused when it has one.
     pub fn cells(&self, scenario_names: &[String], default_seed: Option<u64>) -> Result<Vec<Cell>, String> {
         let seeds = match (&self.seeds, default_seed) {
             (Some(list), None) => list.clone(),
@@ -1539,22 +1448,20 @@ impl Spread {
         Ok(cells)
     }
 
-    /// What this cell changes that lies outside the card's numeric range of that number (card decision, section 8).
-    /// A number whose range is "ask" or missing has no numeric range and is not checked.
     pub fn range_errors(&self, cell: &Cell, card: &Card, env: &Env) -> Vec<String> {
         let mut errs = Vec::new();
         let p = self.points[cell.point];
         let prop = &card.propulsion;
         let thrust = &prop.thrust_coefficient;
         if let Some(k) = thrust.v {
-            errs.extend(outside("point kf_scale -> propulsion.thrust_coefficient", &thrust.unit, k * p.kf_scale, thrust.v, &thrust.range));
+            errs.extend(outside("point kf_scale -> propulsion.thrust_coefficient", &thrust.unit, k * p.kf_scale_ratio, thrust.v, &thrust.range));
         }
         let inertia = &card.mass.inertia;
         if let Some(j) = inertia.v {
             for (r, row) in j.iter().enumerate() {
                 for (c, &x) in row.iter().enumerate() {
                     errs.extend(outside(&format!("point inertia_scale -> mass.inertia[{r}][{c}]"), &inertia.unit,
-                        x * p.inertia_scale, Some(x), &inertia.range));
+                        x * p.inertia_scale_ratio, Some(x), &inertia.range));
                 }
             }
         }
@@ -1564,16 +1471,16 @@ impl Spread {
                 errs.extend(outside(&format!("point lag_s -> {key}"), &rec.unit, lag, rec.v, &rec.range));
             }
         }
-        if let Some(w) = self.maps[cell.map].speed_at_level_min {
+        if let Some(w) = self.maps[cell.map].speed_at_level_min_rads {
             let r = &prop.speed_at_level_min;
             errs.extend(outside("map speed_at_level_min -> propulsion.speed_at_level_min", &r.unit, w, r.v, &r.range));
         }
         let air = &self.air[cell.air];
-        if let Some(d) = air.drag_rotor_linear {
+        if let Some(d) = air.drag_rotor_linear_meas {
             let r = &card.drag_rotor_linear;
             errs.extend(outside("air drag -> drag.rotor_linear", &r.unit, d, r.v, &r.range));
         }
-        if let Some(w) = air.wind_ned_ms {
+        if let Some(w) = air.wind_ned_mps {
             let r = &env.wind_mean_ned;
             for (k, x) in w.into_iter().enumerate() {
                 errs.extend(outside(&format!("air wind_ned[{k}] -> wind.mean_ned"), &r.unit, x, r.v.map(|v| v[k]), &r.range));
@@ -1582,7 +1489,7 @@ impl Spread {
         let g = &self.ground[cell.ground];
         for (key, set, rec) in [
             ("imu1.gyro_bias", g.imu1_gyro_bias_rads, &card.imu1.gyro_bias),
-            ("imu1.accel_bias", g.imu1_accel_bias_ms2, &card.imu1.accel_bias),
+            ("imu1.accel_bias", g.imu1_accel_bias_mps2, &card.imu1.accel_bias),
         ] {
             for (k, x) in set.into_iter().flatten().enumerate() {
                 errs.extend(outside(&format!("ground {key}[{k}]"), &rec.unit, x, rec.v.map(|v| v[k]), &rec.range));

@@ -27,3 +27,7 @@ mavlink-device = { git = "https://github.com/Lmx154/mavlink-device.git", rev = "
 toml = "0.9"
 dshot = { git = "https://github.com/Lmx154/dshot-rs.git", rev = "3557eb111097400c91277c5a69ddefce22c3be44" }
 nix = { version = "0.30", default-features = false, features = ["term", "poll", "fs", "signal"] }
+
+[package.metadata.marv]
+comment-free = true
+unit-names = true

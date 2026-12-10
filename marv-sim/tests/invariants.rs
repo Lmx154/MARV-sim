@@ -1,8 +1,6 @@
-//! The three plant invariants, on the real card and environment, at the 125 us tick.
-//! The tolerances are numerical, not vehicle numbers.
 
 use marv_card::{Card, Env, Spin};
-use marv_sim::math::{mat_t_vec, rot_matrix};
+use marv_sim::math::{mat_t_vec_any, rot_matrix_norm};
 use marv_sim::{Backend, NativeBackend, Plant, Reaction, Start, Truth, Wrench};
 
 const TICK_US: u64 = 125;
@@ -16,23 +14,21 @@ fn load() -> (Card, Env) {
     (card, env)
 }
 
-/// Level and at rest at the origin.
 fn at_rest() -> Truth {
     Truth {
         t_us: 0,
         position_m: [0.0; 3],
-        velocity_ms: [0.0; 3],
-        attitude: [1.0, 0.0, 0.0, 0.0],
+        velocity_mps: [0.0; 3],
+        attitude_quat: [1.0, 0.0, 0.0, 0.0],
         rates_rads: [0.0; 3],
-        accel_ms2: [0.0; 3],
-        ang_accel_rads2: [0.0; 3],
+        accel_mps2: [0.0; 3],
+        ang_accel_rad_per_s2: [0.0; 3],
         on_ground: false,
         settling: false,
         reaction: Reaction::default(),
     }
 }
 
-/// Rotor speed at which four equal rotors carry the weight.
 fn hover_speed(card: &Card, env: &Env) -> f64 {
     let mass = card.mass.mass.v.unwrap();
     let g = env.gravity.v.unwrap();
@@ -40,8 +36,6 @@ fn hover_speed(card: &Card, env: &Env) -> f64 {
     (mass * g / (4.0 * k)).sqrt()
 }
 
-/// The wrench for rotors held exactly at `speeds`. With dt = 0 the lag factor is exactly 0, so the speeds do not
-/// move and the levels do not matter. An integer level cannot hold an arbitrary speed, so the tests use this.
 fn wrench_at(plant: &mut Plant, speeds: [f64; 4], truth: &Truth) -> Wrench {
     plant.set_rotor_speeds(speeds);
     plant.step([0; 4], truth, NO_WIND, 0)
@@ -63,15 +57,14 @@ fn free_fall_accelerates_at_g() {
     let truth = backend.truth();
     for i in 0..3 {
         let want = if i == 2 { g } else { 0.0 };
-        assert!((truth.accel_ms2[i] - want).abs() < 1e-9, "accel {:?}", truth.accel_ms2);
+        assert!((truth.accel_mps2[i] - want).abs() < 1e-9, "accel {:?}", truth.accel_mps2);
     }
-    assert!((truth.velocity_ms[2] - g * t).abs() < 1e-9 * g * t, "v {:?}", truth.velocity_ms);
+    assert!((truth.velocity_mps[2] - g * t).abs() < 1e-9 * g * t, "v {:?}", truth.velocity_mps);
     assert!((truth.position_m[2] - 0.5 * g * t * t).abs() < 1e-9 * 0.5 * g * t * t, "p {:?}", truth.position_m);
-    // Specific force: what an accelerometer would read. Free fall reads nothing.
-    let rot = rot_matrix(truth.attitude);
-    let specific = mat_t_vec(&rot, [truth.accel_ms2[0], truth.accel_ms2[1], truth.accel_ms2[2] - g]);
+    let rot = rot_matrix_norm(truth.attitude_quat);
+    let specific = mat_t_vec_any(&rot, [truth.accel_mps2[0], truth.accel_mps2[1], truth.accel_mps2[2] - g]);
     assert!(specific.iter().all(|x| x.abs() < 1e-9), "specific force {specific:?}");
-    assert_eq!(truth.attitude, at_rest().attitude);
+    assert_eq!(truth.attitude_quat, at_rest().attitude_quat);
 }
 
 #[test]
@@ -91,12 +84,10 @@ fn hover_thrust_balances_weight() {
         backend.step(&wrench, TICK_US);
     }
     let truth = backend.truth();
-    assert!(truth.velocity_ms[2].abs() < 1e-6, "v {:?}", truth.velocity_ms);
+    assert!(truth.velocity_mps[2].abs() < 1e-6, "v {:?}", truth.velocity_mps);
     assert!(truth.position_m[2].abs() < 1e-6, "p {:?}", truth.position_m);
 }
 
-/// Total thrust equals the weight, one spin pair faster than the other. Returns the first torque_z and the yaw rate
-/// after 800 ticks.
 fn yaw_run(card: &Card, env: &Env, ccw_pair_faster: bool) -> (f64, f64) {
     let hover = hover_speed(card, env);
     let fast = 1.1 * hover;
@@ -125,8 +116,6 @@ fn yaw_torque_sign_matches_rotor_spin() {
     let m = &card.motors;
     let r = &card.rotor_position;
 
-    // (a) Each rotor alone. Last two numbers: the wanted sign of the roll torque (right: roll left, -x) and of the
-    // pitch torque (front: nose up, +y), from the conventions 7e.
     let rotors = [
         (m.front_right, &r.front_right, -1.0, 1.0),
         (m.rear_right, &r.rear_right, -1.0, -1.0),
@@ -145,17 +134,15 @@ fn yaw_torque_sign_matches_rotor_spin() {
         assert!(torque[1] * pitch_sign > 0.0, "line {} pitch {torque:?} arm {arm:?}", motor.dshot_line);
     }
 
-    // (b) A faster CCW pair yaws right (+z); a faster CW pair yaws left (-z).
     let (torque_z, rate_z) = yaw_run(&card, &env, true);
     assert!(torque_z > 0.0 && rate_z > 0.0, "ccw faster: torque {torque_z} rate {rate_z}");
     let (torque_z, rate_z) = yaw_run(&card, &env, false);
     assert!(torque_z < 0.0 && rate_z < 0.0, "cw faster: torque {torque_z} rate {rate_z}");
 }
 
-/// The IMU model's specific force (sensors.rs): `R^T (a - g)` in the body frame.
 fn specific_force(truth: &Truth, g: f64) -> [f64; 3] {
-    let a = truth.accel_ms2;
-    mat_t_vec(&rot_matrix(truth.attitude), [a[0], a[1], a[2] - g])
+    let a = truth.accel_mps2;
+    mat_t_vec_any(&rot_matrix_norm(truth.attitude_quat), [a[0], a[1], a[2] - g])
 }
 
 #[test]
@@ -165,48 +152,42 @@ fn ground_contact() {
     let g = env.gravity.v.unwrap();
     let k = card.propulsion.thrust_coefficient.v.unwrap();
 
-    // (a) At rest on the ground at idle thrust for 10 s: position and attitude do not move and the accelerometer reads
-    // gravity only (a clamp that kept the wrench's acceleration would read free fall).
     let idle = [card.propulsion.idle_level.v.unwrap() as u16; 4];
     let start = Start::Ground { roll_pitch_rad: [0.05, -0.03], yaw_rad: 0.5 };
     let mut plant = Plant::new(&card, &env).unwrap();
     let mut backend = NativeBackend::with_start(&card, at_rest(), start).unwrap();
-    let (position, attitude) = (backend.truth().position_m, backend.truth().attitude);
+    let (position, attitude_quat) = (backend.truth().position_m, backend.truth().attitude_quat);
     for _ in 0..10 * ONE_SECOND {
         let wrench = plant.step(idle, backend.truth(), NO_WIND, TICK_US);
         let truth = backend.step(&wrench, TICK_US);
         assert!(truth.on_ground, "left the ground at {} us", truth.t_us);
         assert_eq!(truth.position_m, position);
-        assert_eq!(truth.attitude, attitude);
-        assert_eq!(truth.velocity_ms, [0.0; 3]);
+        assert_eq!(truth.attitude_quat, attitude_quat);
+        assert_eq!(truth.velocity_mps, [0.0; 3]);
         assert_eq!(truth.rates_rads, [0.0; 3]);
         let f = specific_force(truth, g);
         let norm = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
         assert!((norm - g).abs() < 1e-9, "specific force {f:?} at {} us", truth.t_us);
     }
-    // The reaction is minus the applied wrench: N = m g - T cos(tilt) (no drag, no wind).
-    let thrust: f64 = plant.rotor_speeds().iter().map(|w| k * w * w).sum();
-    let normal = mass * g - thrust * rot_matrix(attitude)[2][2];
+    let thrust: f64 = plant.rotor_speeds_rads().iter().map(|w| k * w * w).sum();
+    let normal = mass * g - thrust * rot_matrix_norm(attitude_quat)[2][2];
     assert!((backend.truth().reaction.normal_n - normal).abs() < 1e-9, "N {:?}", backend.truth().reaction);
 
-    // (b) A thrust ramp on a tilted ground: release on the first tick where T cos(tilt) > m g, not before.
     let tilt = Start::Ground { roll_pitch_rad: [0.3, -0.2], yaw_rad: 0.0 };
     let mut plant = Plant::new(&card, &env).unwrap();
     let mut backend = NativeBackend::with_start(&card, at_rest(), tilt).unwrap();
-    let cos_tilt = rot_matrix(backend.truth().attitude)[2][2];
+    let cos_tilt = rot_matrix_norm(backend.truth().attitude_quat)[2][2];
     let held = backend.truth().position_m;
     let ramp_ticks = 2 * ONE_SECOND;
     let mut released = None;
     for i in 1..=ramp_ticks {
-        // Total thrust rises from 0 to 1.5 m g over the ramp.
         let speed = (1.5 * mass * g * i as f64 / ramp_ticks as f64 / (4.0 * k)).sqrt();
         let wrench = wrench_at(&mut plant, [speed; 4], backend.truth());
         let net_up = 4.0 * k * speed * speed * cos_tilt > mass * g;
         let truth = backend.step(&wrench, TICK_US);
         assert_eq!(truth.on_ground, !net_up, "tick {i}: T cos(tilt) {} m g", if net_up { ">" } else { "<=" });
         if net_up {
-            // The release tick integrates normally: the vehicle is already moving up.
-            assert!(truth.position_m[2] < 0.0 && truth.velocity_ms[2] < 0.0, "tick {i}: {truth:?}");
+            assert!(truth.position_m[2] < 0.0 && truth.velocity_mps[2] < 0.0, "tick {i}: {truth:?}");
             released = Some(i);
             break;
         }
@@ -215,16 +196,14 @@ fn ground_contact() {
     let first = released.expect("never released");
     assert!(first > 1, "released at the first tick");
 
-    // (c) Touchdown records the state before the hold. A vehicle with the ground plane falls from 1 m, tilted and
-    // turning; its twin without a plane runs the same arithmetic through the plane, so it shows the pre-hold state.
     let falling = Truth {
         position_m: [0.0, 0.0, -1.0],
-        attitude: [0.9689, 0.1237, 0.2150, 0.0369],
+        attitude_quat: [0.9689, 0.1237, 0.2150, 0.0369],
         rates_rads: [0.3, -0.2, 0.5],
         ..at_rest()
     };
-    let norm = falling.attitude.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let falling = Truth { attitude: falling.attitude.map(|x| x / norm), ..falling };
+    let norm = falling.attitude_quat.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let falling = Truth { attitude_quat: falling.attitude_quat.map(|x| x / norm), ..falling };
     let mut plant_a = Plant::new(&card, &env).unwrap();
     let mut plant_b = Plant::new(&card, &env).unwrap();
     let mut free = NativeBackend::new(&card, falling.clone()).unwrap();
@@ -244,16 +223,16 @@ fn ground_contact() {
         let td = over_ground.touchdown().expect("on the ground without a touchdown record");
         assert!(before.position_m[2] >= 0.0, "contact when the twin is above the plane");
         assert_eq!(td.t_us, before.t_us);
-        assert_eq!(td.velocity_ms, before.velocity_ms);
+        assert_eq!(td.velocity_mps, before.velocity_mps);
         assert_eq!(td.rates_rads, before.rates_rads);
-        let tilt_before = rot_matrix(before.attitude)[2][2].acos();
+        let tilt_before = rot_matrix_norm(before.attitude_quat)[2][2].acos();
         assert!((td.tilt_rad - tilt_before).abs() < 1e-12, "tilt {} vs {tilt_before}", td.tilt_rad);
-        assert!(td.velocity_ms[2] > 4.0 && td.rates_rads[0] != 0.0, "{td:?}");
+        assert!(td.velocity_mps[2] > 4.0 && td.rates_rads[0] != 0.0, "{td:?}");
         let held = over_ground.truth();
         assert_eq!(held.position_m[2], 0.0);
-        assert_eq!(held.velocity_ms, [0.0; 3]);
+        assert_eq!(held.velocity_mps, [0.0; 3]);
         assert_eq!(held.rates_rads, [0.0; 3]);
-        assert_eq!(held.attitude, before.attitude);
+        assert_eq!(held.attitude_quat, before.attitude_quat);
         landed = true;
         break;
     }

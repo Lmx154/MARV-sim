@@ -1,7 +1,3 @@
-//! Runs the real firmware flight step against the plant, in a loop, writes a DataFlash log and judges the run.
-//! Tick table: conventions 6. The loop is the one in decision-sim-seams 8, with RC and the ESC hold rule of
-//! decision-first-pair-wiring B10; the verdict is B11; the spread is B12 with the five points of the rulings' ruling 4;
-//! the matrix of cells (decision-sim-takeoff-landing, section 4) is the spread file with more axes.
 
 use fw_core::handshake::Handshake;
 use fw_core::rc::{RcSample, RcSource, Sticks};
@@ -23,10 +19,10 @@ use marv_sim::log::Log;
 use marv_sim::payload::Payload;
 use marv_sim::pilot::{Ending, Pilot, PilotView};
 use marv_sim::rng::Rng;
-use marv_sim::scenario::{Air, Cell, Ground, MagFaultKind, Map, Point, RcRow, Rotors, Scenario, Spread};
+use marv_sim::scenario::{Air, Cell, GnssJump, Ground, MagFaultKind, Map, MotorThrust, Point, Push, RcRow, Rotors, Scenario, Spread, ThrustGain, WindStep};
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
-use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo};
-use marv_sim::verdict::{Check, Sample, Trace, judge};
+use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo_m};
+use marv_sim::verdict::{Adoption, Check, Sample, Trace, judge};
 use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
 use std::cell::{Cell as StdCell, RefCell};
 use std::io::Write;
@@ -36,30 +32,19 @@ use std::rc::Rc;
 use std::time::Instant;
 
 const TICK_US: u64 = 125;
-/// The ESC exchange: every 8 ticks, 1 kHz.
 const ESC_TICKS: u64 = 8;
-/// The controller's sample rate: the IMU models' rate.
 const IMU_RATE_HZ: f32 = 1.0e6 / IMU_PERIOD_US as f32;
-/// The motors' pole count (poles, not pole pairs; the firmware's `MOT_POLES` default): the one place the sim takes it from,
-/// for the eRPM it hands the flight step and for `set_notch`.
 const MOTOR_POLES: i32 = 14;
-/// `--no-heartbeat`, `--x-inf` (hands-off campaign).
 static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// `--linear-motor`: the old level-to-speed line with a constant pack voltage, instead of the top-end curve and the sagging pack.
 static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The truth yaw (rad, f64 bits) of the plant at the flight step about to run, for the `yaw_hold` hook in `Mix3`.
-/// `--pilot-speed <m/s>`: PILOT_SPEED_XY through Flight::set_pilot_speed_xy before arming (hands-off campaign H13 item 5).
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-/// The GNSS scalars the core gated in the latest update (bit = event source: 0 N, 1 E, 2 VN, 3 VE, 12 VD), for the dump.
 static GATED_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRUTH_YAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn flag(f: &std::sync::atomic::AtomicBool) -> bool {
     f.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The eRPM the ESCs report, by DShot line, from the plant's rotor speeds (rad/s, element `e` = motor `e + 1`, which is
-/// line `line_of_element(e)`): rev/min times pole pairs, stamped `t_us` on the flight step's clock.
 fn erpm_lines(speeds_rads: [f64; 4], t_us: u64) -> [Option<(u32, u64)>; LINES] {
     let mut erpm = [None; LINES];
     for (e, w) in speeds_rads.iter().enumerate() {
@@ -69,12 +54,8 @@ fn erpm_lines(speeds_rads: [f64; 4], t_us: u64) -> [Option<(u32, u64)>; LINES] {
     }
     erpm
 }
-/// A stick report: every 32 ticks, 4 ms (B10).
 const RC_TICKS: u64 = 32;
-/// A receiver report (N19, `[scenario] rc_source = "receiver"`): every 80 ticks, 10 ms (100 reports/s, section 65). The
-/// pilot still makes its report every RC_TICKS; the newest one is sent.
 const RX_TICKS: u64 = 80;
-/// Noise streams, one per sensor (src/rng.rs).
 const STREAM_IMU1: u64 = 1;
 const STREAM_IMU2: u64 = 2;
 
@@ -97,23 +78,14 @@ every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
 The plant is the top-end motor curve with a sagging pack (the scenario's battery volts are the pack's rest voltage) unless
 --linear-motor: the old level-to-speed line, no voltage dependence, the monitor sees the scenario's volts unsagged.";
 
-/// `--noaid-sigma`: replaces `Tuning::nav_noaid_sigma_m` (the armed no-aid position hold's sigma) for every estimator.
 static NOAID_SIGMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 
-/// `--tuning-override <name>=<value>` (a negative-control option, not for the flight's own runs): replaces one of
-/// `psc_posz_p`, `psc_velz_p`, `psc_velz_i` in the flight code's `Tuning`.
-/// `--ground-s <s>` (P-G4b): replaces the `after_s` of a pilot scenario's first phase (the ground phase, disarmed) and
-/// lengthens `duration_s` by the difference; the scenario files are not changed.
 static GROUND_S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
-/// The sim world's origin (the env's), set by `run_one` when the scenario has a mission.
 static GDN_SIM_ORIGIN: std::sync::OnceLock<Origin> = std::sync::OnceLock::new();
 
-/// `--params <file>`: the 14 gains the file gives (the defaults for those it lacks).
 static PARAM_GAINS: std::sync::OnceLock<Gains> = std::sync::OnceLock::new();
 
-/// The station's parameter file (`gcs-mavlink` param_file.rs `parse`): one `NAME,VALUE` per line, `#` starts a comment,
-/// blank lines skipped, an optional BOM, name up to 16 characters ended by a comma or whitespace, the value a finite f64.
 fn parse_param_file(text: &str) -> Result<Vec<(String, f64)>, String> {
     let mut entries = Vec::new();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -144,8 +116,6 @@ fn parse_param_file(text: &str) -> Result<Vec<(String, f64)>, String> {
     Ok(entries)
 }
 
-/// The gains a parameter file gives: the defaults, with the ATC_* gains of the file (the last line of a name wins) in place.
-/// A value that is not an f32 or is outside `Gains::MIN`..`Gains::MAX` is an error naming the parameter.
 fn gains_from_param_file(text: &str) -> Result<Gains, String> {
     let mut g = Gains::of(&Tuning::DEFAULT);
     for (name, number) in parse_param_file(text)? {
@@ -159,7 +129,6 @@ fn gains_from_param_file(text: &str) -> Result<Gains, String> {
     Ok(g)
 }
 
-/// Hands `PARAM_GAINS` (if given) to the flight step, as the board does before arming.
 fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>) -> Result<Flight<E, C, A>, String> {
     if let Some(g) = PARAM_GAINS.get()
         && !flight.set_gains(*g)
@@ -169,8 +138,6 @@ fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flig
     Ok(flight)
 }
 
-/// `[hover] ref_n`: the seed of the flight code's hover reference (source Seed, the other settings default), requested
-/// before the first step; the flight code puts it in force at its first disarmed step.
 fn apply_hover<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>, scenario: &Scenario) -> Result<Flight<E, C, A>, String> {
     use fw_flight::hover_ref::{Settings, Source};
     if let Some(r) = scenario.hover_ref_n
@@ -186,27 +153,20 @@ static TUNING_OVERRIDE: std::sync::Mutex<Vec<(String, f32)>> = std::sync::Mutex:
 struct Args {
     card: PathBuf,
     env: PathBuf,
-    /// The env's git-ignored `home_override`: its records replace the env file's (origin and field).
     home: Option<PathBuf>,
     seed: Option<u64>,
-    /// `--shadow mahony-baro` or `--shadow eskf`: the estimator in the shadow slot.
     shadow: Option<ShadowKind>,
-    /// `--estimator`: the flight step's estimator; `None` is the default Mahony with no `steer` line.
     steer: Option<SteerCfg>,
-    /// `--preroll <s>`: the runner's pre-roll before scenario time 0 (decision-nav-eskf D5), in base ticks.
     preroll: Option<u64>,
-    /// `--window <from_s>,<to_s>` (repeatable): scenario-time intervals the `steer` run reports one `window` line for.
     windows: Vec<(u64, u64)>,
     job: Job,
 }
 
-/// The flight step's estimator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EstKind {
     Mahony,
     Eskf1,
     Eskf2,
-    /// G-1b: `SteerMix` of `EskfSteer` around an `Eskf::new` core (attitude, rates, horizontal) and an `EskfZ` (vertical).
     Eskf3,
 }
 
@@ -215,7 +175,6 @@ struct SteerCfg {
     est: EstKind,
 }
 
-/// Which logs a spread keeps: `Fail` only those of cells with a failing check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Logs {
     Fail,
@@ -227,7 +186,6 @@ enum Job {
     Spread { spread: PathBuf, out_dir: PathBuf, only: Option<String>, logs: Logs },
 }
 
-/// `Ok(None)` means --help.
 fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     let (mut card, mut env, mut scenario, mut seed, mut out) = (None, None, None, None, None);
     let (mut point, mut spread, mut out_dir) = (None, None, None);
@@ -356,7 +314,6 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     }))
 }
 
-/// The speed at which four rotors carry the weight.
 fn hover_speed(card: &Card, env: &Env) -> Result<f64, String> {
     let mass = card.mass.mass.v.ok_or("mass.mass is \"ask\"")?;
     let g = env.gravity.v.ok_or("gravity.g is \"ask\"")?;
@@ -364,84 +321,59 @@ fn hover_speed(card: &Card, env: &Env) -> Result<f64, String> {
     Ok((mass * g / (4.0 * k)).sqrt())
 }
 
-/// The card the plant and the backend read at a spread point: k_F and the inertia tensor scaled, both motor time
-/// constants set to the lag; the cell's map shape and rotor drag; the scenario's payload (mass, inertia, rotor and IMU
-/// positions from the composed centre of mass). The flight code keeps the compiled card.
 fn plant_card(card: &Card, point: Option<Point>, map: &Map, air: &Air, payload: &Payload) -> Result<Card, String> {
     let mut c = card.clone();
     payload.apply(&mut c)?;
     if let Some(p) = point {
         let prop = &mut c.propulsion;
-        prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale);
-        c.mass.inertia.v = c.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale)));
+        prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
+        c.mass.inertia.v = c.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
         if let Some(lag) = p.lag_s {
             prop.time_constant_up.v = Some(lag);
             prop.time_constant_down.v = Some(lag);
         }
     }
-    if let Some(w) = map.speed_at_level_min {
+    if let Some(w) = map.speed_at_level_min_rads {
         c.propulsion.speed_at_level_min.v = Some(w);
     }
-    if let Some(d) = air.drag_rotor_linear {
+    if let Some(d) = air.drag_rotor_linear_meas {
         c.drag_rotor_linear.v = Some(d);
     }
     Ok(c)
 }
 
-/// The shadow slot (decision-sim-seams 9): `MahonyBaro` fed the same sensors as the flight step and the gate's armed
-/// state the step left, compared with the flight step's estimator (I9) and with truth (B4 a2). Nothing it does
-/// reaches the flight step, the log or the verdict.
 struct Shadow {
     est: MahonyBaro,
-    /// The gate's state after the previous step, as `Flight::step` gives its own estimator.
     armed: bool,
-    /// Step time and truth down at VertKf's initialisation (the vehicle is still then in every scenario).
     init: Option<(u64, f64)>,
-    /// Steps judged (from 5 s after the initialisation), sums of squares and largest errors, D (m) and vD (m/s).
     n: u64,
     d2: f64,
     d_max: f64,
     v2: f64,
     v_max: f64,
-    /// Judged steps with |vD error| above 3 sigma (B3's test-only sigma check).
     v_3sigma: u64,
-    /// Judged steps with velocity_d or position_d false.
     flags_lost: u64,
-    /// Airborne seen since the initialisation, then the first touchdown after it; the largest errors and 3-sigma count
-    /// before that touchdown (the touchdown hold zeroes the velocity in one tick, which no IMU sample shows).
     airborne: bool,
     landed: bool,
     pre_td: (f64, f64, u64),
-    /// Judged steps before the first touchdown: the window of the owner's vertical-speed rule (2026-11-21), whose
-    /// 3-sigma count is `pre_td.2`; a run that never lifts off or never touches down has the whole judged window.
     pre_td_n: u64,
-    /// The barometer model's drift state at the initialisation, m, and the largest |D error| with the drift since then
-    /// taken out (the model's h = true height + drift, so D - truth = -(drift - drift0) + the filter's own error).
     drift0: f64,
     d_max_nodrift: f64,
-    /// Airborne = the plant's `Truth::on_ground` false at every 125 us tick since the previous step (a touchdown that
-    /// lifts off at the next tick shows). The step of the last lift-off (contact in the previous step's ticks, none in
-    /// this one's); before any, the run start. Lift-offs counted.
     was_ground: Option<bool>,
     liftoff_us: u64,
     liftoffs: u64,
-    /// Judged airborne steps; of them, |vD error| above 3 sigma: count, first and last time since lift-off (s), the
-    /// largest |error|/sigma, and how many within 2 s of lift-off.
     air_n: u64,
     air_v3: u64,
     air_v3_since: (f64, f64),
     air_v3_ratio: f64,
     air_v3_2s: u64,
     air_v3_half_s: u64,
-    /// The first touchdown after lift-off: its step, and the D error (raw, drift taken out) there and 2 s later.
     td_us: Option<u64>,
     d_td: Option<(f64, f64)>,
     d_td2: Option<(f64, f64)>,
-    /// Steps whose attitude, rates or tilt/rates flags differ from the flight step's estimator, bit for bit (I9).
     identity_breaks: u64,
 }
 
-/// The judged window starts this long after the initialisation, us (B4 a2: "from 5 s after initialisation").
 const SHADOW_SETTLE_US: u64 = 5_000_000;
 
 impl Shadow {
@@ -452,7 +384,6 @@ impl Shadow {
             air_v3_2s: 0, air_v3_half_s: 0, td_us: None, d_td: None, d_td2: None, identity_breaks: 0 }
     }
 
-    /// After each flight step, as `Flight::step` runs its estimator (a non-finite IMU sample never reaches it).
     fn feed(&mut self, sensors: &Sensors, out: &StepOut, truth: &Truth, drift_m: f64, ground: bool) {
         self.est.set_armed(self.armed);
         self.armed = out.armed;
@@ -478,7 +409,7 @@ impl Shadow {
         let Some((t0, d0)) = self.init else { return };
         let ed = f64::from(nav.position_m[2]) - (truth.position_m[2] - d0);
         let ed_nd = ed + (drift_m - self.drift0);
-        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_ms[2];
+        let ev = f64::from(nav.velocity_mps[2]) - truth.velocity_mps[2];
         let sigma_v = nav.sigma.map_or(f64::INFINITY, |s| f64::from(s.velocity_d_mps));
         self.airborne |= !ground;
         if self.airborne && ground && !self.landed {
@@ -518,7 +449,6 @@ impl Shadow {
         }
     }
 
-    /// One line, `key value` pairs after `shadow mahony-baro`.
     fn line(&self) -> String {
         let v = self.est.vert();
         let n = self.n.max(1) as f64;
@@ -541,14 +471,12 @@ air_v3_within_2s {} air_v3_within_half_s {} liftoffs {} td_s {} d_td {} d_td_nod
     }
 }
 
-/// Which estimator `--shadow` puts in the shadow slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowKind {
     MahonyBaro,
     Eskf,
 }
 
-/// A shadow slot's estimator: fed after each flight step, reported in one line.
 trait Slot {
     fn feed(&mut self, sensors: &Sensors, out: &StepOut, truth: &Truth, drift_m: f64, ground: bool);
     fn line(&self) -> String;
@@ -563,8 +491,6 @@ impl Slot for Shadow {
     }
 }
 
-/// Tilt error, rad: the angle between NED down seen in the body frame (the third row of the body-to-NED matrix) for two
-/// attitudes [w, x, y, z]; it does not depend on the yaw of either (the same form as verdict.rs `down_gap_deg`).
 fn tilt_err(a: [f64; 4], b: [f64; 4]) -> f64 {
     let z = |q: [f64; 4]| {
         let [w, x, y, zz] = q;
@@ -574,7 +500,6 @@ fn tilt_err(a: [f64; 4], b: [f64; 4]) -> f64 {
     (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]).clamp(-1.0, 1.0).acos()
 }
 
-/// The 321 yaw of [w, x, y, z], rad.
 fn yaw_of(q: [f64; 4]) -> f64 {
     let [w, x, y, z] = q;
     (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (y * y + z * z))
@@ -586,32 +511,23 @@ fn wrap_pi(a: f64) -> f64 {
 
 type TruthStep = (u64, [f64; 4], [f64; 3], [f64; 3], bool);
 
-/// The shadow slot with `Eskf` (decision-nav-eskf-20261120, E1b item 5): fed as `MahonyBaro`'s slot; its state refers
-/// to the horizon (`NavState.t_us`), so it is compared with the truth of that step. Heading against truth while
-/// `heading` is valid; north-east against truth (the offset between the filter's origin and the sim's removed) while
-/// `position_ne` is valid; vertical as `mahony-baro`'s line; tilt beside Mahony's (the flight step's estimator, at the
-/// step time) on the same steps. Nothing it does reaches the flight step, the log or the verdict.
 struct EskfShadow {
     est: Eskf,
     armed: bool,
     sim_origin: Origin,
-    /// Truth of the recent steps: t_us, attitude, velocity, position, contact since the previous step.
     hist: std::collections::VecDeque<TruthStep>,
     dt_s: f64,
     last_t: Option<u64>,
-    // heading
     h_valid_s: f64,
     h_bad_s: f64,
     h_first_s: Option<f64>,
     h_worst: f64,
-    // north-east
     ne_valid_s: f64,
     ne_out3_s: f64,
     ne_n: u64,
     ne_p2: f64,
     ne_pmax: f64,
     ne_vmax: f64,
-    // vertical (as `mahony-baro`)
     init: Option<(u64, f64)>,
     drift0: f64,
     v_n: u64,
@@ -621,27 +537,21 @@ struct EskfShadow {
     vd2: f64,
     vd_max: f64,
     vd_3sigma: u64,
-    /// The a2 rule's window (5 s after the initialisation to the first touchdown, both at the horizon): steps judged and
-    /// 3-sigma vD steps; airborne seen, landed.
     pre_td_n: u64,
     pre_td_v3: u64,
     airborne: bool,
     landed: bool,
-    // tilt: Eskf (at the horizon) and Mahony (at the step) on the same steps
     t_n: u64,
     te2: f64,
     te_max: f64,
     tm2: f64,
     tm_max: f64,
-    /// Tilt alignment time, and the tilt sums split at 5 s after it: (n, Eskf^2, Mahony^2) for the first 5 s and after;
-    /// and the Eskf against the truth of the current step (not the horizon), for contrast.
     t_align: Option<u64>,
     split: [(u64, f64, f64); 2],
     te_now2: f64,
 }
 
 impl EskfShadow {
-    /// The declination from the sim's field, as the tests set it (C4).
     fn new(tuning: &Tuning, env: &Env) -> Result<EskfShadow, String> {
         let mut t = *tuning;
         let f = env.magnetic_field_ned.v.ok_or("magnetic_field.ned is \"ask\"")?;
@@ -663,7 +573,7 @@ impl Slot for EskfShadow {
         if !r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite()) {
             return;
         }
-        self.hist.push_back((truth.t_us, truth.attitude, truth.velocity_ms, truth.position_m, ground));
+        self.hist.push_back((truth.t_us, truth.attitude_quat, truth.velocity_mps, truth.position_m, ground));
         while self.hist.len() > 1_000 {
             self.hist.pop_front();
         }
@@ -675,7 +585,7 @@ impl Slot for EskfShadow {
         let qe = nav.attitude_quat.map(f64::from);
         let sig = self.est.sigmas();
         if nav.valid.tilt {
-            let (e, m) = (tilt_err(qe, q), tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude));
+            let (e, m) = (tilt_err(qe, q), tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude_quat));
             self.t_n += 1;
             self.te2 += e * e;
             self.te_max = self.te_max.max(e);
@@ -684,7 +594,7 @@ impl Slot for EskfShadow {
             let t_al = *self.t_align.get_or_insert(nav.t_us);
             let k = usize::from(nav.t_us >= t_al + 5_000_000);
             self.split[k] = (self.split[k].0 + 1, self.split[k].1 + e * e, self.split[k].2 + m * m);
-            let now = tilt_err(qe, truth.attitude);
+            let now = tilt_err(qe, truth.attitude_quat);
             self.te_now2 += now * now;
         }
         if nav.valid.heading {
@@ -695,7 +605,7 @@ impl Slot for EskfShadow {
             self.h_worst = self.h_worst.max(e);
         }
         if nav.valid.position_ne {
-            let off = self.est.origin().map_or([0.0; 3], |o| ned_from_geo(&self.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
+            let off = self.est.origin().map_or([0.0; 3], |o| ned_from_geo_m(&self.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
             let pe = [f64::from(nav.position_m[0]) + off[0] - p[0], f64::from(nav.position_m[1]) + off[1] - p[1]];
             let ve = [f64::from(nav.velocity_mps[0]) - v[0], f64::from(nav.velocity_mps[1]) - v[1]];
             let out3 = pe[0].abs() > 3.0 * f64::from(sig.pos_m[0]) || pe[1].abs() > 3.0 * f64::from(sig.pos_m[1]) || ve[0].abs() > 3.0 * f64::from(sig.vel_mps[0]) || ve[1].abs() > 3.0 * f64::from(sig.vel_mps[1]);
@@ -732,7 +642,6 @@ impl Slot for EskfShadow {
         }
     }
 
-    /// One line, `key value` pairs after `shadow eskf`.
     fn line(&self) -> String {
         let s = self.est.stats();
         let rms = |sum: f64, n: u64| (sum / n.max(1) as f64).sqrt();
@@ -757,11 +666,8 @@ screens {} gated {} resets_height {} resets_yaw {} resets_gps {} reinits {} yaw_
     }
 }
 
-/// The `Eskf` steering the flight step, wrapped only to read its gyro-bias estimate and re-initialisation count after
-/// the run (`Flight` owns its estimator). Everything it returns is the Eskf's own.
 struct Steering {
     eskf: Eskf,
-    /// Largest |gyro bias| component seen, rad/s, and the Eskf's re-initialisations: read after the run.
     info: Rc<StdCell<(f32, u32)>>,
 }
 
@@ -782,11 +688,8 @@ impl Estimator for Steering {
     }
 }
 
-/// What the eskf3 run reads of the composite after each step (the `Flight` owns it): the core's counters, the output's
-/// tracking errors at each correction, the G6-B latch time and the origin the horizontal position refers to.
 #[derive(Default)]
 struct Info3 {
-    /// The pre-roll's offset: board time minus scenario time, us.
     off_us: u64,
     stats: EskfStats,
     vert_reinits: u32,
@@ -794,31 +697,21 @@ struct Info3 {
     ring_dropped: u32,
     corrected: u32,
     origin: Option<fw_flight::gnc::GeoPoint>,
-    /// Scenario time (us) of the first G6-B latch record (NKI Src 8, Ok 0) and of the first yaw alignment.
     latch_t_us: Option<u64>,
     align_t_us: Option<u64>,
-    /// Tracking error at each correction: attitude (rad), velocity (m/s), position (m): count, sums of squares, largest.
     track: [(u64, f64, f64); 3],
-    /// Largest |gyro bias| component of the core, rad/s, the board time (us) and the axis where it was first reached.
     bias_max: f32,
     bias_max_t_us: u64,
     bias_max_axis: usize,
-    /// The core's gyro bias (rad/s) at the last step of each whole board second.
     bias_by_s: Vec<(u64, [f32; 3])>,
-    /// HM3b: the yaw injection (scenario time).
     hm_inject_t_us: Option<u64>,
 }
 
-/// `SteerMix` over leaked storage (the host is not memory-constrained), wrapped to fill `Info3`. HM3b: `inject` is the
-/// scenario's `yaw_inject` (board time, rad), applied once before the first update at or after its time; `air` is the
-/// airborne latch Flight last handed over.
 struct Mix3 {
     mix: SteerMix<'static, RING>,
     info: Rc<RefCell<Info3>>,
     inject: Option<(u64, f32)>,
-    /// `yaw_hold` (board time, rad): from then on, before every update, the filter's yaw is set to the truth yaw + rad.
     hold: Option<(u64, f32)>,
-    /// The yaw of the latest output, rad.
     last_yaw: Option<f32>,
 }
 
@@ -888,45 +781,29 @@ impl Estimator for Mix3 {
 
 type ErrorRow = (u64, Option<f64>, Option<f64>, Option<f64>, f64);
 
-/// The eskf3 additions of the `steer` line: heading error against truth while `heading` is valid and the horizontal
-/// position error against truth (current time) while `position_ne` is valid, and every valid step's figures for the
-/// `--window` lines.
 struct Ext {
     info: Rc<RefCell<Info3>>,
     sim_origin: Origin,
-    /// (steps, sum of squares, largest), rad and m.
     hdg: (u64, f64, f64),
     ne: (u64, f64, f64),
-    /// Steps with the heading flag, with the NE flags.
     hdg_flag_steps: u64,
     ne_flag_steps: u64,
     steps: u64,
-    /// Per step: t_us, tilt error (None if tilt invalid), heading error, horizontal error, truth tilt, all rad or m.
     rows: Vec<ErrorRow>,
-    /// Scenario times of the first and last step with NE flags dropped after having been valid, and of NE valid again.
     ne_prev: bool,
     ne_drops: Vec<(u64, bool)>,
 }
 
-/// The `steer` line's accumulators: the steering estimator's tilt error against truth at the same step (rad), split at
-/// 5 s after its tilt first becomes valid, and the step-to-step change of the motor levels.
 #[derive(Default)]
 struct Steer {
     t0: Option<u64>,
-    /// [first 5 s, after]: steps, sum of squares, largest.
     tilt: [(u64, f64, f64); 2],
     prev: Option<[u16; 4]>,
-    /// Sum of squared level changes (DShot counts) over the four motors, and the count of motor changes: consecutive
-    /// steps that both spin.
     dm2: f64,
     dm_n: u64,
-    /// Every valid step's time and tilt error (rad), for the per-touchdown figures.
     hist: Vec<(u64, f64)>,
-    /// The first step with the gate armed.
     t_arm: Option<u64>,
-    /// Largest |yaw difference| between the estimate and truth over the valid-tilt steps, rad.
     yaw_max: f64,
-    /// eskf3 only.
     ext: Option<Ext>,
 }
 
@@ -938,10 +815,10 @@ impl Steer {
         if let Some(x) = self.ext.as_mut() {
             x.steps += 1;
             let v = &out.nav.valid;
-            let tilt = v.tilt.then(|| tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude));
-            let hdg = v.heading.then(|| wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude)).abs());
+            let tilt = v.tilt.then(|| tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude_quat));
+            let hdg = v.heading.then(|| wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude_quat)).abs());
             let ne = v.position_ne.then(|| {
-                let off = x.info.borrow().origin.map_or([0.0; 3], |o| ned_from_geo(&x.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
+                let off = x.info.borrow().origin.map_or([0.0; 3], |o| ned_from_geo_m(&x.sim_origin, o.lat_e7, o.lon_e7, o.alt_mm));
                 let pe = [f64::from(out.nav.position_m[0]) + off[0] - truth.position_m[0],
                     f64::from(out.nav.position_m[1]) + off[1] - truth.position_m[1]];
                 pe[0].hypot(pe[1])
@@ -958,16 +835,16 @@ impl Steer {
                 x.ne_drops.push((out.t_us, v.position_ne));
                 x.ne_prev = v.position_ne;
             }
-            let z = truth.attitude;
+            let z = truth.attitude_quat;
             let truth_tilt = (1.0 - 2.0 * (z[1] * z[1] + z[2] * z[2])).clamp(-1.0, 1.0).acos();
             x.rows.push((out.t_us, tilt, hdg, ne, truth_tilt));
         }
         if out.nav.valid.tilt {
-            let e = tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude);
+            let e = tilt_err(out.nav.attitude_quat.map(f64::from), truth.attitude_quat);
             let t0 = *self.t0.get_or_insert(out.t_us);
             let k = usize::from(out.t_us >= t0 + 5_000_000);
             self.hist.push((out.t_us, e));
-            self.yaw_max = self.yaw_max.max(wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude)).abs());
+            self.yaw_max = self.yaw_max.max(wrap_pi(yaw_of(out.nav.attitude_quat.map(f64::from)) - yaw_of(truth.attitude_quat)).abs());
             let t = &mut self.tilt[k];
             *t = (t.0 + 1, t.1 + e * e, t.2.max(e));
         }
@@ -992,7 +869,6 @@ impl Steer {
             EstKind::Eskf2 => "eskf2",
             EstKind::Eskf3 => "eskf3",
         };
-        // The take-off window: tilt error (valid steps) from the first armed step to 3 s after the first lift-off.
         let w: Vec<f64> = match (self.t_arm, t_lo) {
             (Some(a), Some(l)) => self.hist.iter().filter(|(t, _)| *t >= a && *t <= l + 3_000_000).map(|h| h.1).collect(),
             _ => Vec::new(),
@@ -1063,39 +939,35 @@ ne_rms_m {:.4} ne_max_m {:.4} ne_flag_steps {} steps {} ne_flag_edges {}",
     }
 }
 
-/// The simulated world: what the flight step is run against.
 struct World {
     plant: Plant,
     backend: NativeBackend,
     imu1: ImuModel,
     imu2: ImuModel,
     slow: SlowSensors,
-    wind_ned_ms: [f64; 3],
+    wind_ned_mps: [f64; 3],
 }
 
-/// The script row in force at `t_us` (the first row is at 0).
 fn row_at(script: &[RcRow], t_us: u64) -> RcRow {
     *script.iter().rfind(|r| r.t_us <= t_us).unwrap_or(&script[0])
 }
 
-/// What the verdict reads of one flight step.
 fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
-    let (sp_q, sp_heading_rate) = match out.setpoint {
+    let (sp_quat, sp_heading_rate_rads) = match out.setpoint {
         Setpoint::Attitude { attitude_quat, heading_rate_rads, .. } => (attitude_quat.map(f64::from), f64::from(heading_rate_rads)),
         _ => ([1.0, 0.0, 0.0, 0.0], 0.0),
     };
-    // The same bits as the firmware's DMD record (step.rs, encode_step).
     let flags = out.allocation.map(|a| {
         let s = a.saturation;
         u8::from(s.roll) | u8::from(s.pitch) << 1 | u8::from(s.yaw) << 2 | u8::from(s.thrust_low) << 3
             | u8::from(s.thrust_high) << 4
     });
-    let target_d = match out.setpoint {
+    let target_d_m = match out.setpoint {
         Setpoint::Altitude { down_m, .. } => f64::from(down_m),
         Setpoint::Position { position_m, .. } => f64::from(position_m[2]),
         _ => f64::NAN,
     };
-    let pos_target_ne = match out.setpoint {
+    let pos_target_ne_m = match out.setpoint {
         Setpoint::Position { position_m, .. } => [f64::from(position_m[0]), f64::from(position_m[1])],
         _ => [f64::NAN; 2],
     };
@@ -1125,16 +997,16 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
     }
     Sample {
         t_us: truth.t_us,
-        truth_q: truth.attitude,
-        truth_rates: truth.rates_rads,
-        truth_accel: truth.accel_ms2,
-        nav_q: out.nav.attitude_quat.map(f64::from),
-        sp_q,
-        sp_heading_rate,
+        truth_quat: truth.attitude_quat,
+        truth_rates_rads: truth.rates_rads,
+        truth_accel_mps2: truth.accel_mps2,
+        nav_quat: out.nav.attitude_quat.map(f64::from),
+        sp_quat,
+        sp_heading_rate_rads,
         armed: out.armed,
         flags,
-        truth_pos: truth.position_m,
-        truth_vel: truth.velocity_ms,
+        truth_pos_m: truth.position_m,
+        truth_vel_mps: truth.velocity_mps,
         on_ground: truth.on_ground,
         settling: truth.settling,
         reaction: truth.reaction,
@@ -1142,22 +1014,20 @@ fn sample(truth: &Truth, out: &StepOut, baro_drift_m: f64) -> Sample {
         mode: mode_code(out.mode),
         vel_d_valid: out.nav.valid.velocity_d,
         pos_d_valid: out.nav.valid.position_d,
-        nav_d: f64::from(out.nav.position_m[2]),
-        target_d,
+        nav_d_m: f64::from(out.nav.position_m[2]),
+        target_d_m,
         thrust_n: out.demand.map_or(0.0, |d| f64::from(d.thrust_n)),
         finite: logged.iter().all(|x| x.is_finite()),
         baro_drift_m,
-        nav_ne: [f64::from(out.nav.position_m[0]), f64::from(out.nav.position_m[1])],
-        pos_target_ne,
+        nav_ne_m: [f64::from(out.nav.position_m[0]), f64::from(out.nav.position_m[1])],
+        pos_target_ne_m,
         position_covered,
-        attitude_sp: out.attitude_sp_quat.map(f64::from),
-        rate_sp: out.rate.target_rads.map(f64::from),
+        attitude_sp_quat: out.attitude_sp_quat.map(f64::from),
+        rate_sp_rads: out.rate.target_rads.map(f64::from),
         rate_i_nm: out.rate.i_nm.map(f64::from),
     }
 }
 
-/// The scenario's GNSS hold and compass faults (G4), applied to the samples the flight code is given: the last GNSS
-/// sample outside a hold and the stuck compass field.
 #[derive(Default)]
 struct Faults {
     gnss_prev: Option<fw_core::sample::GnssSample>,
@@ -1165,7 +1035,6 @@ struct Faults {
 }
 
 impl Faults {
-    /// `t_us` is scenario time (negative in the pre-roll), `height_m` the truth height above the start.
     fn apply(&mut self, sc: &Scenario, t_us: i64, height_m: f64, s: &mut Sensors) {
         let within = |w: &[(u64, u64)]| t_us >= 0 && w.iter().any(|&(from, to)| t_us as u64 >= from && (t_us as u64) < to);
         if within(&sc.gnss_lost) {
@@ -1182,8 +1051,7 @@ impl Faults {
                 None if within(&sc.gnss_hold) => {}
                 None => self.gnss_prev = Some(*g),
             }
-            // Hands-off campaign: the reported position moved by north_m, east_m from `at` on.
-            if let Some((at, [n, e])) = sc.gnss_jump.filter(|j| t_us >= 0 && t_us as u64 >= j.0) {
+            if let Some(GnssJump { at_us: at, north_east_m: [n, e] }) = sc.gnss_jump.filter(|j| t_us >= 0 && t_us as u64 >= j.at_us) {
                 let _ = at;
                 if let (Some(la), Some(lo)) = (g.reading.lat_e7.as_mut(), g.reading.lon_e7.as_mut()) {
                     let lat = *la as f64 * 1e-7;
@@ -1199,7 +1067,6 @@ impl Faults {
             match f.kind {
                 MagFaultKind::Rotate if f.below_m.is_none_or(|b| height_m < b) => {
                     let (a, b) = ((f.axis + 1) % 3, (f.axis + 2) % 3);
-                    // HM3b: a ramp of rate_rad_s from `from`, up to deg in size; without a rate the step to deg.
                     let ang = match f.rate_rad_s {
                         None => f.deg_rad,
                         Some(r) => f.deg_rad.signum() * (r * (t_us - f.from_us) as f64 * 1e-6).min(f.deg_rad.abs()),
@@ -1216,8 +1083,6 @@ impl Faults {
     }
 }
 
-/// Runs at most `ticks` base ticks (with a pilot, until its phase table ends); returns how many ticks and flight steps
-/// it made and what the verdict needs.
 #[allow(clippy::too_many_arguments, reason = "the tick loop takes the flight step, the world and each optional rig (pilot, log, shadow, steer) as its own argument so each is borrowed mutably on its own")]
 fn run<E: Estimator, C: Controller, A: Allocator>(
     mut flight: Flight<E, C, A>,
@@ -1231,49 +1096,35 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
     preroll_ticks: u64,
 ) -> (u64, u64, Trace, Vec<HoStep>) {
     let mut ho: Vec<HoStep> = Vec::new();
-    // The newest StepOut's time and command, as the ESC task sees them; none yet counts as (0, Stop).
     let mut newest = (0, MotorCommand::STOP);
     let mut levels = [0u16; 4];
     let mut pending: Option<RcSample> = None;
     let mut trace = Trace::default();
-    // The barometer model's drift when the flight code is first given a barometer sample (the pre-roll's included).
     let mut drift0: Option<f64> = None;
     let mut mode_log = ModeLog::new();
-    // N2 plumbing state.
     MSN.with(|m| *m.borrow_mut() = MsnRec::default());
     let mut msvc = fw_core::mission::MissionService::new();
     let (mut up_next, mut hb_last, mut cmd_next) = (0usize, None, 0usize);
     let mut gdn_in: Option<fw_core::mission::GdnTargets> = None;
-    // Campaign mission: the first HOLD step, the first accepted Start, AUTO's end at the last waypoint (for `resume` and
-    // `after_hold_s`), the previous step's state and leg.
     let (mut t_hold1, mut t_start1, mut t_done, mut t_ret1) = (None::<u64>, None::<u64>, None::<u64>, None::<u64>);
     let (mut st_prev, mut leg_prev) = (0u8, None::<u8>);
-    // Part 3: the board's battery path (src/batt_fs.rs): fw_core::battery::Monitor stepped at 10 Hz with the pack voltage, the
-    // armed flag and the BATT_* settings; its cell byte | CELL_KNOWN_OK (known not critical) to Flight::set_battery_cell every step.
-    let (bvolts, bc) = &scenario.battery;
+    let (bvolts, bc) = (&scenario.battery.volts, &scenario.battery.config_any);
     let bcfg = fw_core::battery::Config { cells: bc[0] as i32, low_cell_v: bc[1] as f32, crt_cell_v: bc[2] as f32, timer_s: bc[3] as i32, act: bc[4] as i32 };
     let mut bmon = fw_core::battery::Monitor::new();
     let (mut bnext, mut bcell, mut barmed) = (0u64, 0u8, false);
     let volts_at = |t: u64| -> f64 {
-        let i = bvolts.partition_point(|r| r.0 <= t);
-        if i == 0 { return bvolts[0].1; }
-        if i == bvolts.len() { return bvolts[i - 1].1; }
+        let i = bvolts.partition_point(|r| r.t_us <= t);
+        if i == 0 { return bvolts[0].volts_v; }
+        if i == bvolts.len() { return bvolts[i - 1].volts_v; }
         let (a, b) = (bvolts[i - 1], bvolts[i]);
-        a.1 + (b.1 - a.1) * (t - a.0) as f64 / (b.0 - a.0) as f64
+        a.volts_v + (b.volts_v - a.volts_v) * (t - a.t_us) as f64 / (b.t_us - a.t_us) as f64
     };
     let mut flight_steps: u64 = 0;
     let mut ran = 0;
-    // The scenario's GNSS hold and compass faults (G4): the last GNSS sample outside a hold, the stuck compass field.
     let mut faults = Faults::default();
-    // Campaign N: a phase with baro_lost / gnss_lost has started (latched to the end of the run).
     let (mut phase_baro_lost, mut phase_gnss_lost) = (false, false);
-    // Contact at any tick since the last stick report: what the pilot's eye catches between reports (Amendment B1).
     let mut touched = false;
-    // Contact at any tick since the last flight step, for the shadow's airborne time.
     let mut contact = false;
-    // The pre-roll (decision-nav-eskf D5): the flight code runs on the board clock 0..off with the plant pinned at the
-    // initial state; the scenario then starts at board time `off`. The flight code, the shadow and the sensors' stamps
-    // see board time = scenario time + off; the log, the verdict trace and the ESC rule see scenario time.
     let off = preroll_ticks * TICK_US;
     flight.set_notch(MOTOR_POLES);
     if let Some(&v) = PILOT_SPEED.get() {
@@ -1289,7 +1140,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             pinned.t_us = k * TICK_US;
             world.slow.tick(&pinned);
             if (k - 1).is_multiple_of(period) {
-                let sticks = Sticks { roll_norm: row.roll, pitch_norm: row.pitch, throttle_norm: row.throttle, yaw_norm: row.yaw };
+                let sticks = Sticks { roll_norm: row.roll_norm, pitch_norm: row.pitch_norm, throttle_norm: row.throttle_norm, yaw_norm: row.yaw_norm };
                 pending = Some(RcSample { sticks, arm: row.arm, switch6: row.mode, source, mission: row.mission,
                     t_us: pinned.t_us - TICK_US });
             }
@@ -1303,10 +1154,10 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                     drift0 = Some(world.slow.baro.drift_m());
                 }
                 flight.set_last_radio_heartbeat_us((!flag(&NO_HEARTBEAT)).then_some(sensors.imu1.t_us));
-                TRUTH_YAW.store(yaw_of(pinned.attitude).to_bits(), std::sync::atomic::Ordering::Relaxed);
-                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), pinned.t_us) });
+                TRUTH_YAW.store(yaw_of(pinned.attitude_quat).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                let out = flight.step(&FlightInputs { sensors, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds_rads(), pinned.t_us) });
                 if let Some(a) = flight.take_hover_adoption() {
-                    trace.adoptions.push((pinned.t_us, a.old_n as f64, a.new_n as f64));
+                    trace.adoptions.push(Adoption { t_us: pinned.t_us, old_n: a.old_n as f64, new_n: a.new_n as f64 });
                 }
                 if flag(&X_INF) {
                     flight.sim_clear_track_error();
@@ -1316,10 +1167,8 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 }
             }
         }
-        // A sample made at the last pre-roll ticks, not yet taken, would carry a pre-roll stamp into the shifted clock.
         let _ = world.slow.take();
     }
-    // Receiver reports (N19): the newest row the pilot or script made, and whether its phase is a lost one.
     let mut rx_newest: Option<(marv_sim::scenario::RcRow, bool)> = None;
     for k in 0..ticks {
         let now = world.backend.truth().t_us;
@@ -1328,7 +1177,6 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             trace.esc.push((now, levels));
         }
         if k.is_multiple_of(RC_TICKS) {
-            // The script row in force, or the pilot's report from what it sees (it flies on through a lost link).
             let mut phase_lost = false;
             let row = match pilot.as_deref_mut() {
                 None => row_at(&scenario.rc_script, now),
@@ -1353,51 +1201,49 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                     report.row
                 }
             };
-            // Only the newest report reaches the next flight step, once.
             let lost = phase_lost || scenario.rc_lost.iter().any(|&(from, to)| now >= from && now < to);
             rx_newest = Some((row, phase_lost));
             if !lost && !scenario.receiver {
                 let given = row;
-                let sticks = Sticks { roll_norm: given.roll, pitch_norm: given.pitch, throttle_norm: given.throttle, yaw_norm: given.yaw };
+                let sticks = Sticks { roll_norm: given.roll_norm, pitch_norm: given.pitch_norm, throttle_norm: given.throttle_norm, yaw_norm: given.yaw_norm };
                 pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Crsf,
                     mission: given.mission, t_us: now + off });
                 trace.rc_us.push(now);
-                log.rc(now, [given.roll, given.pitch, given.throttle, given.yaw], given.arm);
+                log.rc(now, [given.roll_norm, given.pitch_norm, given.throttle_norm, given.yaw_norm], given.arm);
             }
         }
-        if scenario.receiver && k.is_multiple_of(RX_TICKS) && let Some((given, phase_lost)) = rx_newest {
-            // The transmitter off: a lost phase, or a scripted `[rc] lost` window at this report's time.
-            if !(phase_lost || scenario.rc_lost.iter().any(|&(from, to)| now >= from && now < to)) {
-                let sticks = Sticks { roll_norm: given.roll, pitch_norm: given.pitch, throttle_norm: given.throttle, yaw_norm: given.yaw };
-                pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Receiver,
-                    mission: given.mission, t_us: now + off });
-                trace.rc_us.push(now);
-                log.rc(now, [given.roll, given.pitch, given.throttle, given.yaw], given.arm);
-            }
+        if scenario.receiver
+            && k.is_multiple_of(RX_TICKS)
+            && let Some((given, phase_lost)) = rx_newest
+            && !(phase_lost || scenario.rc_lost.iter().any(|&(from, to)| now >= from && now < to))
+        {
+            let sticks = Sticks { roll_norm: given.roll_norm, pitch_norm: given.pitch_norm, throttle_norm: given.throttle_norm, yaw_norm: given.yaw_norm };
+            pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Receiver,
+                mission: given.mission, t_us: now + off });
+            trace.rc_us.push(now);
+            log.rc(now, [given.roll_norm, given.pitch_norm, given.throttle_norm, given.yaw_norm], given.arm);
         }
-        // The scenario's wind steps (P7): the mean wind plus every step whose time has come.
-        let mut wind = world.wind_ned_ms;
-        for &(_, delta) in scenario.wind_steps.iter().filter(|(at_us, _)| now >= *at_us) {
+        let mut wind = world.wind_ned_mps;
+        for &WindStep { delta_ned_mps: delta, .. } in scenario.wind_steps.iter().filter(|w| now >= w.t_us) {
             for k in 0..3 {
                 wind[k] += delta[k];
             }
         }
-        let gain = scenario.thrust_gain.map_or(1.0, |(a, b, g0, g1)| g0 + (g1 - g0) * ((now.clamp(a, b) - a) as f64 / (b - a) as f64));
+        let gain = scenario.thrust_gain.map_or(1.0, |ThrustGain { from_us: a, to_us: b, from_ratio: g0, to_ratio: g1 }| g0 + (g1 - g0) * ((now.clamp(a, b) - a) as f64 / (b - a) as f64));
         if scenario.thrust_gain.is_some() {
             for line in 0..4 {
                 world.plant.set_thrust_scale(line, gain);
             }
         }
-        if let Some((at, line, scale)) = scenario.motor_thrust.filter(|m| now >= m.0) {
+        if let Some(MotorThrust { at_us: at, line, scale_frac: scale }) = scenario.motor_thrust.filter(|m| now >= m.at_us) {
             let _ = at;
             world.plant.set_thrust_scale(line, scale * gain);
         }
-        // The scenario's battery volts are the pack's rest voltage; the plant sags it by the rotors' current.
         world.plant.set_rest_voltage(Some(volts_at(now)));
         let mut wrench = world.plant.step(levels, world.backend.truth(), wind, TICK_US);
-        if let Some((_, _, [fn_, fe])) = scenario.push.filter(|p| now >= p.0 && now < p.1) {
-            let rot = marv_sim::math::rot_matrix(world.backend.truth().attitude);
-            let fb = marv_sim::math::mat_t_vec(&rot, [fn_, fe, 0.0]);
+        if let Some(Push { north_east_n: [fn_, fe], .. }) = scenario.push.filter(|p| now >= p.from_us && now < p.to_us) {
+            let rot = marv_sim::math::rot_matrix_norm(world.backend.truth().attitude_quat);
+            let fb = marv_sim::math::mat_t_vec_any(&rot, [fn_, fe, 0.0]);
             for (f, b) in wrench.force_n.iter_mut().zip(fb) {
                 *f += b;
             }
@@ -1452,21 +1298,19 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 g.t_us += off;
             }
             flight.set_last_radio_heartbeat_us((!flag(&NO_HEARTBEAT)).then_some(sensors_f.imu1.t_us));
-            TRUTH_YAW.store(yaw_of(truth.attitude).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            TRUTH_YAW.store(yaw_of(truth.attitude_quat).to_bits(), std::sync::atomic::Ordering::Relaxed);
             if let Some(m) = scenario.mission.get(up_next).filter(|m| truth.t_us >= m.at_us) {
                 up_next += 1;
                 let origin = GDN_SIM_ORIGIN.get().expect("sim origin for the mission");
-                // The board's service input `armed` is false since H2 (src/mission.rs): an upload is taken while armed.
                 let (ack, g) = upload(&mut msvc, m, sensors_f.imu1.t_us, false, origin);
                 MSN.with(|r| r.borrow_mut().uploads.push((truth.t_us, ack, msvc.count(), msvc.plan_id(), g.count,
-                    g.alts_m[..usize::from(g.count)].to_vec(), g.return_m, g.heights_ok, m.waypoints.clone())));
+                    g.alts_m[..usize::from(g.count)].to_vec(), g.return_m, g.heights_ok, m.waypoints_m.clone())));
                 gdn_in = Some(g);
             }
-            if !scenario.mission.is_empty() {
-                // The board: the Stepper's FLIGHT_GDN set (with the plan id), given every step.
-                if let Some(g) = gdn_in {
-                    flight.set_mission(g);
-                }
+            if !scenario.mission.is_empty()
+                && let Some(g) = gdn_in
+            {
+                flight.set_mission(g);
             }
             if let Some((a, b)) = scenario.station_hb {
                 if truth.t_us >= a && truth.t_us < b {
@@ -1477,7 +1321,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if truth.t_us >= bnext {
                 bnext = truth.t_us + 100_000;
                 let t_ms = (truth.t_us + off) / 1000;
-                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { pack_v: world.plant.pack_volts().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
+                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { pack_v: world.plant.pack_v().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
                 let cell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
                 if cell != bcell || MSN.with(|m| m.borrow().batt.is_empty()) {
                     MSN.with(|m| m.borrow_mut().batt.push((truth.t_us, cell)));
@@ -1499,9 +1343,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.set_command(StationCommand { command, link: if c.2 { CLink::Radio } else { CLink::Usb } });
                 cmd_now = Some(name);
             }
-            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds(), sensors_f.imu1.t_us) });
+            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds_rads(), sensors_f.imu1.t_us) });
             if let Some(a) = flight.take_hover_adoption() {
-                trace.adoptions.push((sensors_f.imu1.t_us, a.old_n as f64, a.new_n as f64));
+                trace.adoptions.push(Adoption { t_us: sensors_f.imu1.t_us, old_n: a.old_n as f64, new_n: a.new_n as f64 });
             }
             if let Some(name) = cmd_now {
                 use fw_flight::hands_off::CommandResult;
@@ -1557,19 +1401,16 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             }
             flight_steps += 1;
 
-            // The firmware's rule (`log_due`): IMU1 every step; NAV, SETP, DMD, MOT every step armed, every 8th disarmed.
             let due = log_due((flight_steps - 1) as u32, out.armed);
             if due.imu {
                 log.imu(truth.t_us, 0, &s1.reading);
             }
             log.imu(truth.t_us, 1, &s2.reading);
             log.truth(&truth);
-            log.rotors(truth.t_us, levels, world.plant.rotor_speeds());
+            log.rotors(truth.t_us, levels, world.plant.rotor_speeds_rads());
             if due.block {
                 log.step(&out);
             }
-            // The board's MODE (at the first step and at every change of the selected or effective mode) and SPN (the
-            // step block's cadence, only while the setpoint is Altitude), src/flight.rs.
             if mode_log.pending(&out) {
                 log.mode(&out);
                 mode_log.done(&out);
@@ -1587,80 +1428,55 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
     (ran, flight_steps, trace, ho)
 }
 
-/// Hands-off campaign: what the run records of the state machine after every flight step (aligned with `trace.steps`):
-/// the state code, the H12 track fault, the estimator's heading flag.
 #[derive(Clone, Copy)]
 struct HoStep {
     state: u8,
     tf: bool,
     hdg: bool,
-    /// H13: the anchor (nav NE) and the braking allowance b after the step (read before the rule-off control clears it);
-    /// X in force.
     anchor: Option<([f32; 2], f32)>,
     x_m: f32,
-    /// For the `MARV_HO_DUMP` per-step file: Valid.velocity_ne, Valid.position_ne, the nav NE velocity, the gated GNSS scalars.
     vne: bool,
     pne: bool,
     nav_v: [f32; 2],
     gated: u32,
-    /// N: the demand's collective (N; NaN without a demand), Flight::sim_hover (m g, H, H in use, BLIND's corrected
-    /// collective).
     coll_n: f32,
     hover: (f32, f32, bool, Option<f32>),
-    /// N2: crash rule K would fire after the step (shadow); Flight::sim_td (TD's held time us, the time needed, the low mark).
     crash: bool,
     td: (u64, u64, bool),
-    /// Campaign mission: Flight::leg_active after the step.
     leg: Option<u8>,
 }
 
 type Upload = (u64, String, u8, u32, u8, Vec<f32>, f32, bool, Vec<[f64; 3]>);
 
-/// N2 plumbing, per run (one run per thread): the upload (time, the service's last answer, items committed, plan id, the
-/// target count, their heights, the return height) and every command (time, name, result).
 #[derive(Default)]
 struct MsnRec {
-    /// Every upload: time, the service's last answer, items committed, plan id, target count, heights, return height,
-    /// heights_ok, and the list's TRUE waypoints.
     uploads: Vec<Upload>,
     cmds: Vec<(u64, &'static str, String)>,
-    /// Part 3: every change of the battery cell byte given to Flight::set_battery_cell (time, byte).
     batt: Vec<(u64, u8)>,
 }
 
 thread_local! {
     static MSN: RefCell<MsnRec> = RefCell::new(MsnRec::default());
-    /// `MARV_HO_DUMP2`: the per-step text of the latest ho_line (written by run_one).
     static DUMP2: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// N2 plumbing: the list uploaded to fw_core's mission service on the radio link as the station does (MISSION_COUNT, then
-/// every MISSION_ITEM_INT in order: the waypoints, command 16, frame 3, at their geodetic points from the sim origin; the
-/// return item, command 20, x = y = 0), then the board's `push_gdn` set (`select_targets`).
 fn upload(svc: &mut fw_core::mission::MissionService, m: &marv_sim::scenario::Mission, now_us: u64, armed: bool, origin: &Origin)
     -> (String, fw_core::mission::GdnTargets) {
-    svc.set_limits(m.upload_limits.0, m.upload_limits.1);
+    svc.set_limits(m.upload_alt_min_m, m.upload_alt_max_m);
     use fw_core::mission::{Frame, Link as MLink, Rx, RxItem, select_targets};
     let frame = |msg| Frame { link: MLink::Radio, src_system: 255, src_component: 190, target_system: 1, target_component: 1, msg };
-    let n = m.waypoints.len() + 1;
+    let n = m.waypoints_m.len() + 1;
     let mut last = svc.handle(now_us, armed, &frame(Rx::Count { count: n as u16, mission_type: 0 }));
     for seq in 0..n {
-        let (w, command) = if seq + 1 < n { (m.waypoints[seq], 16) } else { ([0.0, 0.0, m.return_h], 20) };
-        // The return item carries x = y = 0 (the contract's check): it returns to home.
+        let (w, command) = if seq + 1 < n { (m.waypoints_m[seq], 16) } else { ([0.0, 0.0, m.return_h_m], 20) };
         let (x, y) = if command == 20 { (0, 0) } else { let (x, y, _) = geo_from_ned(origin, [w[0], w[1], 0.0]); (x, y) };
         let item = RxItem { seq: seq as u16, frame: 3, command, x, y, z_bits: (w[2] as f32).to_bits(), mission_type: 0 };
         last = svc.handle(now_us, armed, &frame(Rx::ItemInt(item)));
     }
-    let g = select_targets(m.radius_m as f32, svc.items(), svc.plan_id(), m.limits);
+    let g = select_targets(m.radius_m as f32, svc.items(), svc.plan_id(), (m.alt_min_m, m.alt_max_m));
     (format!("{:?}", last.map(|t| t.msg)).replace(' ', ""), g)
 }
 
-/// The `hands_off` verdict line (hands-off campaign). Times are scenario seconds. The hold point is the Position target at the
-/// first HOLD step moved into the truth frame by that step's offset between truth and the estimate (truth N, E at that step
-/// when the setpoint is not Position); every distance is the TRUE horizontal distance from it. The reference is the first
-/// scheduled fault at or after 0 (yaw inject or hold, compass fault, GNSS loss or jump, thrust loss, wind step), else HOLD
-/// entry. land_by: what was below T3' when the 1.0 s debounce that ended in LAND began (tf track fault, hdg heading flag, ne
-/// position flags), or link when T3' held to LAND (the 10 s link rule).
 fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
     let st = &trace.steps;
     let n = st.len().min(ho.len());
@@ -1677,17 +1493,16 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
             hist.push(format!("{}@{:.3}", letter(ho[k].state), secs(st[k].t_us)));
         }
     }
-    // The hands-off entry: the first HOLD step, else (stick loss straight into LAND or BLIND) the first hands-off step.
     let k_hold = (0..n).find(|&k| ho[k].state == 3).or_else(|| (0..n).find(|&k| !matches!(ho[k].state, 1 | 7)));
     let hp = k_hold.map(|k| {
         let p = &st[k];
-        if p.pos_target_ne.iter().all(|v| v.is_finite()) {
-            [p.pos_target_ne[0] + p.truth_pos[0] - p.nav_ne[0], p.pos_target_ne[1] + p.truth_pos[1] - p.nav_ne[1]]
+        if p.pos_target_ne_m.iter().all(|v| v.is_finite()) {
+            [p.pos_target_ne_m[0] + p.truth_pos_m[0] - p.nav_ne_m[0], p.pos_target_ne_m[1] + p.truth_pos_m[1] - p.nav_ne_m[1]]
         } else {
-            [p.truth_pos[0], p.truth_pos[1]]
+            [p.truth_pos_m[0], p.truth_pos_m[1]]
         }
     });
-    let d = |k: usize| hp.map(|h| (st[k].truth_pos[0] - h[0]).hypot(st[k].truth_pos[1] - h[1]));
+    let d = |k: usize| hp.map(|h| (st[k].truth_pos_m[0] - h[0]).hypot(st[k].truth_pos_m[1] - h[1]));
     let k0 = k_hold.unwrap_or(n);
     let first = |from: usize, f: &dyn Fn(usize) -> bool| (from..n).find(|&k| f(k));
     let k_tf = first(k0, &|k| ho[k].tf);
@@ -1722,9 +1537,9 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
     refs.extend(scenario.yaw_hold.map(|y| y.at_us));
     refs.extend(scenario.mag_fault.filter(|f| f.from_us >= 0).map(|f| f.from_us as u64));
     refs.extend(scenario.gnss_lost.iter().map(|w| w.0));
-    refs.extend(scenario.gnss_jump.map(|j| j.0));
-    refs.extend(scenario.motor_thrust.map(|m| m.0));
-    refs.extend(scenario.wind_steps.iter().map(|w| w.0));
+    refs.extend(scenario.gnss_jump.map(|j| j.at_us));
+    refs.extend(scenario.motor_thrust.map(|m| m.at_us));
+    refs.extend(scenario.wind_steps.iter().map(|w| w.t_us));
     let t_ref = refs.into_iter().min().or(k_hold.map(|k| st[k].t_us));
     let dt = |k: Option<usize>| k.zip(t_ref).map(|(k, r)| secs(st[k].t_us) - secs(r));
     let dmax = |from: usize, to: usize| (from..to).filter_map(|k| d(k).map(|v| (v, k))).fold(None, |a: Option<(f64, usize)>, b| match a {
@@ -1734,45 +1549,38 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
     let all = dmax(k0, n);
     let hold_max = dmax(k0, k_land.unwrap_or(n));
     let trk_max = (k0..k_land.unwrap_or(n)).filter(|&k| ho[k].state == 3)
-        .map(|k| (st[k].nav_ne[0] - st[k].pos_target_ne[0]).hypot(st[k].nav_ne[1] - st[k].pos_target_ne[1]))
+        .map(|k| (st[k].nav_ne_m[0] - st[k].pos_target_ne_m[0]).hypot(st[k].nav_ne_m[1] - st[k].pos_target_ne_m[1]))
         .filter(|v| v.is_finite()).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
     let drop = |f: &dyn Fn(usize) -> bool| first(k0, &|k| !f(k)).map(|k| st[k].t_us);
     let hdg_drop = drop(&|k| ho[k].hdg);
     let ne_drop = drop(&|k| st[k].position_covered);
-    let e_deg = |k: usize| wrap_pi(yaw_of(st[k].nav_q) - yaw_of(st[k].truth_q)).to_degrees();
+    let e_deg = |k: usize| wrap_pi(yaw_of(st[k].nav_quat) - yaw_of(st[k].truth_quat)).to_degrees();
     let t_hold = k_hold.map(|k| st[k].t_us).unwrap_or(0);
     let tds: Vec<&marv_sim::backend::Touchdown> = trace.touchdowns.iter().filter(|t| t.t_us >= t_hold).collect();
     let td = k_land.and_then(|kl| tds.iter().find(|t| t.t_us >= st[kl].t_us).copied()).or(tds.first().copied());
     let k_td = td.map(|t| st[..n].partition_point(|p| p.t_us < t.t_us).min(n - 1));
     let lift_after = td.map_or(0, |t| trace.liftoffs.iter().filter(|&&l| l > t.t_us).count());
     let mot_off = trace.esc.last().is_some_and(|e| e.1 == [0; 4]);
-    let hp_off = k_hold.zip(hp).map(|(k, h)| (st[k].truth_pos[0] - h[0]).hypot(st[k].truth_pos[1] - h[1]));
-    // The stick loss: the first scripted window, else (a phase with lost = true) the first gap in the reports given.
+    let hp_off = k_hold.zip(hp).map(|(k, h)| (st[k].truth_pos_m[0] - h[0]).hypot(st[k].truth_pos_m[1] - h[1]));
     let per = if scenario.receiver { RX_TICKS } else { RC_TICKS } * TICK_US;
     let rc_gap = trace.rc_us.windows(2).find(|w| w[1] - w[0] > 3 * per).map(|w| w[0] + per)
         .or(trace.rc_us.last().filter(|&&l| l + 1_000_000 < st[n - 1].t_us).map(|l| l + per));
     let lost = scenario.rc_lost.first().map(|w| w.0).or(rc_gap);
     let e_max = (k0..k_land.unwrap_or(n)).map(|k| e_deg(k).abs()).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
     let k_end = k_stop.unwrap_or(n);
-    // The Position target's walk in HOLD (nav frame) from the first HOLD step's target, and the time the target moved between
-    // consecutive HOLD steps (unlocked: the shaper's target follows the position while braking); the nav gap |(nav - truth)
-    // - (nav - truth) at HOLD entry| in HOLD (I-H3).
     let k_end_hold = k_land.unwrap_or(n);
-    let r0 = k_hold.map(|k| st[k].pos_target_ne);
-    let r_walk = r0.and_then(|r| (k0..k_end_hold).filter(|&k| ho[k].state == 3).map(|k| (st[k].pos_target_ne[0] - r[0]).hypot(st[k].pos_target_ne[1] - r[1]))
+    let r0 = k_hold.map(|k| st[k].pos_target_ne_m);
+    let r_walk = r0.and_then(|r| (k0..k_end_hold).filter(|&k| ho[k].state == 3).map(|k| (st[k].pos_target_ne_m[0] - r[0]).hypot(st[k].pos_target_ne_m[1] - r[1]))
         .filter(|v| v.is_finite()).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b)))));
-    let r_moving_s = (k0 + 1..k_end_hold).filter(|&k| ho[k].state == 3 && st[k].pos_target_ne != st[k - 1].pos_target_ne).count() as f64 * IMU_PERIOD_US as f64 * 1e-6;
-    let g0 = k_hold.map(|k| [st[k].nav_ne[0] - st[k].truth_pos[0], st[k].nav_ne[1] - st[k].truth_pos[1]]);
-    let nav_gap = g0.and_then(|g| (k0..k_end_hold).map(|k| (st[k].nav_ne[0] - st[k].truth_pos[0] - g[0]).hypot(st[k].nav_ne[1] - st[k].truth_pos[1] - g[1]))
+    let r_moving_s = (k0 + 1..k_end_hold).filter(|&k| ho[k].state == 3 && st[k].pos_target_ne_m != st[k - 1].pos_target_ne_m).count() as f64 * IMU_PERIOD_US as f64 * 1e-6;
+    let g0 = k_hold.map(|k| [st[k].nav_ne_m[0] - st[k].truth_pos_m[0], st[k].nav_ne_m[1] - st[k].truth_pos_m[1]]);
+    let nav_gap = g0.and_then(|g| (k0..k_end_hold).map(|k| (st[k].nav_ne_m[0] - st[k].truth_pos_m[0] - g[0]).hypot(st[k].nav_ne_m[1] - st[k].truth_pos_m[1] - g[1]))
         .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b)))));
-    // H13: the anchor in the truth frame (moved by the truth - nav offset of the step it was first seen), true and nav
-    // distances from it; which distance tripped; the stopping distance (true |p - A| at the first step after the anchor
-    // with true horizontal speed < 0.3 m/s); position-flag drops shorter than 1.0 s while hands-off before LAND.
     let k_a = (0..n).find(|&k| ho[k].anchor.is_some());
     let an = k_a.and_then(|k| ho[k].anchor.map(|(a, b)| (k, [f64::from(a[0]), f64::from(a[1])], f64::from(b))));
-    let a_true = an.map(|(k, a, _)| [a[0] + st[k].truth_pos[0] - st[k].nav_ne[0], a[1] + st[k].truth_pos[1] - st[k].nav_ne[1]]);
-    let da_t = |k: usize| a_true.map(|a| (st[k].truth_pos[0] - a[0]).hypot(st[k].truth_pos[1] - a[1]));
-    let da_n = |k: usize| an.map(|(_, a, _)| (st[k].nav_ne[0] - a[0]).hypot(st[k].nav_ne[1] - a[1]));
+    let a_true = an.map(|(k, a, _)| [a[0] + st[k].truth_pos_m[0] - st[k].nav_ne_m[0], a[1] + st[k].truth_pos_m[1] - st[k].nav_ne_m[1]]);
+    let da_t = |k: usize| a_true.map(|a| (st[k].truth_pos_m[0] - a[0]).hypot(st[k].truth_pos_m[1] - a[1]));
+    let da_n = |k: usize| an.map(|(_, a, _)| (st[k].nav_ne_m[0] - a[0]).hypot(st[k].nav_ne_m[1] - a[1]));
     let x_m = f64::from(ho[n - 1].x_m);
     let trip_by = k_tf.map(|k| match (da_n(k), an) {
         (Some(d), Some((_, _, b))) if st[k].position_covered && d > x_m + b => "anchor",
@@ -1783,8 +1591,8 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
     let da_max_pre = fold_max(ka0, k_land.unwrap_or(n), &da_t);
     let da_max = fold_max(ka0, n, &da_t);
     let dan_max_pre = fold_max(ka0, k_land.unwrap_or(n), &|k| if st[k].position_covered { da_n(k) } else { None });
-    let k_stopped = (ka0..n).find(|&k| st[k].truth_vel[0].hypot(st[k].truth_vel[1]) < 0.3);
-    let v_entry = k_a.map(|k| st[k].truth_vel[0].hypot(st[k].truth_vel[1]));
+    let k_stopped = (ka0..n).find(|&k| st[k].truth_vel_mps[0].hypot(st[k].truth_vel_mps[1]) < 0.3);
+    let v_entry = k_a.map(|k| st[k].truth_vel_mps[0].hypot(st[k].truth_vel_mps[1]));
     let mut short_drops = 0;
     let mut run_from: Option<u64> = None;
     for s in st.iter().take(k_land.unwrap_or(n)).skip(k0) {
@@ -1794,12 +1602,9 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
             short_drops += usize::from(s.t_us - f < 1_000_000);
         }
     }
-    // H14: the LAND law flown on each LAND step (Position setpoint with the track fault: Brake; without: Hold; otherwise Level),
-    // seconds in each up to touchdown (or the end), the law at touchdown; peak true horizontal speed and tilt in Brake; true distance
-    // from the LAND start point to touchdown; motor stops (any ESC level 0) while armed... at a true height above 0.3 m.
     let dt_step = IMU_PERIOD_US as f64 * 1e-6;
     let law = |k: usize| -> Option<u8> {
-        (ho[k].state == 6).then(|| if st[k].pos_target_ne.iter().all(|v| v.is_finite()) { if ho[k].tf { 0 } else { 1 } } else { 2 })
+        (ho[k].state == 6).then(|| if st[k].pos_target_ne_m.iter().all(|v| v.is_finite()) { if ho[k].tf { 0 } else { 1 } } else { 2 })
     };
     let k_land_end = k_td.unwrap_or(n);
     let mut law_s = [0.0f64; 3];
@@ -1808,14 +1613,14 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
         if let Some(l) = law(k) {
             law_s[usize::from(l)] += dt_step;
             if l == 0 {
-                brake_vmax = brake_vmax.max(s.truth_vel[0].hypot(s.truth_vel[1]));
-                brake_tilt = brake_tilt.max(tilt_err(s.truth_q, [1.0, 0.0, 0.0, 0.0]).to_degrees());
+                brake_vmax = brake_vmax.max(s.truth_vel_mps[0].hypot(s.truth_vel_mps[1]));
+                brake_tilt = brake_tilt.max(tilt_err(s.truth_quat, [1.0, 0.0, 0.0, 0.0]).to_degrees());
             }
         }
     }
     let law_td = k_td.and_then(|k| (k.saturating_sub(5)..=k).rev().find_map(law));
     let law_name = |l: Option<u8>| ["brake", "hold", "level"].get(usize::from(l.unwrap_or(9))).copied().unwrap_or("none");
-    let land_to_td = k_land.zip(k_td).map(|(a, b)| (st[b].truth_pos[0] - st[a].truth_pos[0]).hypot(st[b].truth_pos[1] - st[a].truth_pos[1]));
+    let land_to_td = k_land.zip(k_td).map(|(a, b)| (st[b].truth_pos_m[0] - st[a].truth_pos_m[0]).hypot(st[b].truth_pos_m[1] - st[a].truth_pos_m[1]));
     let t_arm = st.iter().find(|p| p.armed).map_or(u64::MAX, |p| p.t_us);
     let mut air_stops = 0usize;
     let mut air_stop_first: Option<(u64, f64)> = None;
@@ -1824,17 +1629,16 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
             continue;
         }
         let k = st[..n].partition_point(|p| p.t_us < t).min(n - 1);
-        let h = -st[k].truth_pos[2];
+        let h = -st[k].truth_pos_m[2];
         if h > 0.3 {
             air_stops += 1;
             air_stop_first.get_or_insert((t, h));
         }
     }
-    let hop = k_td.map(|kt| (kt..k_end).map(|k| -st[k].truth_pos[2]).fold(0.0, f64::max));
-    // N: heights and vertical speeds are TRUE (vz down positive); collectives x the card's m g.
+    let hop = k_td.map(|kt| (kt..k_end).map(|k| -st[k].truth_pos_m[2]).fold(0.0, f64::max));
     let mg = f64::from(ho[n - 1].hover.0);
     let coll = |k: usize| f64::from(ho[k].coll_n) / mg;
-    let h_at = |k: usize| -st[k].truth_pos[2];
+    let h_at = |k: usize| -st[k].truth_pos_m[2];
     let k_of = |t: u64| st[..n].partition_point(|p| p.t_us < t).min(n - 1);
     let h_entry = k_land.map(h_at);
     let h_entry_mg = k_land.map(|k| f64::from(ho[k].hover.1) / mg);
@@ -1847,15 +1651,13 @@ fn ho_line(scenario: &Scenario, trace: &Trace, ho: &[HoStep]) -> String {
     };
     let blind_c0 = k_blind.and_then(|kb| mean(kb, k_trim.or(kb_end).unwrap_or(n), &coll));
     let blind_c1 = k_trim.and_then(|k| ho[k].hover.3).map(|c| f64::from(c) / mg);
-    // True net vertical acceleration (down positive) over BLIND's first second, and from the correction for up to 3 s
-    // (or to first ground contact).
-    let acc = |a: usize, b: usize| (b > a + 1).then(|| (st[b - 1].truth_vel[2] - st[a].truth_vel[2]) / (secs(st[b - 1].t_us) - secs(st[a].t_us)));
+    let acc = |a: usize, b: usize| (b > a + 1).then(|| (st[b - 1].truth_vel_mps[2] - st[a].truth_vel_mps[2]) / (secs(st[b - 1].t_us) - secs(st[a].t_us)));
     let k_contact = td.map(|t| k_of(t.t_us));
     let a0 = k_blind.and_then(|kb| acc(kb, k_trim.unwrap_or(k_of(st[kb].t_us + 1_000_000))));
     let a1 = k_trim.and_then(|kt| acc(kt, k_of(st[kt].t_us + 3_000_000).min(k_contact.unwrap_or(n)).min(kb_end.unwrap_or(n))));
     let desc_end = k_contact.unwrap_or(n);
     let vz_mean = k_land.filter(|&kl| desc_end > kl + 1).map(|kl| (h_at(kl) - h_at(desc_end - 1)) / (secs(st[desc_end - 1].t_us) - secs(st[kl].t_us)));
-    let vz_max = k_land.and_then(|kl| fold_max(kl, desc_end, &|k| Some(st[k].truth_vel[2])));
+    let vz_max = k_land.and_then(|kl| fold_max(kl, desc_end, &|k| Some(st[k].truth_vel_mps[2])));
     let h_gain = k_land.zip(h_entry).and_then(|(kl, he)| fold_max(kl, n, &|k| Some(h_at(k) - he)));
     let k5 = k_land.map(|kl| k_of(st[kl].t_us + 5_000_000));
     let dh5 = k_land.zip(k5).map(|(kl, k)| h_at(k) - h_at(kl));
@@ -1879,10 +1681,10 @@ dh5_m {} dh5_max_m {} dh5_min_m {} coll_min_1s_mg {} mstop_s {} h_mstop_m {} con
         opt(k_blind.map(|k| st[k].t_us)), opt(td.map(|t| t.t_us)), opt(k_stop.map(|k| st[k].t_us)), opt(k_disarm.map(|k| st[k].t_us)),
         num(dt(k_tf), 3), num(dt(k_land), 3), num(k_tf.and_then(d), 2), num(k_land.and_then(d), 2), num(k_td.and_then(d), 2),
         num(k_stop.and_then(d), 2), num(all.map(|a| a.0), 2), opt(all.map(|a| st[a.1].t_us)), num(hold_max.map(|a| a.0), 2), num(trk_max, 2),
-        opt(hdg_drop), opt(ne_drop), num(k_land.map(e_deg), 1), num(k_land.map(|k| -st[k].truth_pos[2]), 2),
-        num(k_stop.map(|k| -st[k].truth_pos[2]), 3), num(k_stop.map(|k| st[k].truth_vel[2]), 3),
-        num(td.map(|t| t.velocity_ms[2]), 3), num(td.map(|t| t.velocity_ms[0].hypot(t.velocity_ms[1])), 3), num(td.map(|t| t.tilt_rad.to_degrees()), 2),
-        tds.len(), lift_after, if mot_off { "yes" } else { "no" }, st[n - 1].armed, num(d(n - 1), 2), -st[n - 1].truth_pos[2],
+        opt(hdg_drop), opt(ne_drop), num(k_land.map(e_deg), 1), num(k_land.map(|k| -st[k].truth_pos_m[2]), 2),
+        num(k_stop.map(|k| -st[k].truth_pos_m[2]), 3), num(k_stop.map(|k| st[k].truth_vel_mps[2]), 3),
+        num(td.map(|t| t.velocity_mps[2]), 3), num(td.map(|t| t.velocity_mps[0].hypot(t.velocity_mps[1])), 3), num(td.map(|t| t.tilt_rad.to_degrees()), 2),
+        tds.len(), lift_after, if mot_off { "yes" } else { "no" }, st[n - 1].armed, num(d(n - 1), 2), -st[n - 1].truth_pos_m[2],
         num(k_hold.map(e_deg), 1), num(e_max, 1), num(hop, 3), num(r_walk, 2), r_moving_s, num(nav_gap, 2),
         opt(k_a.map(|k| st[k].t_us)), num(an.map(|a| a.2), 3), x_m, num(v_entry, 2), trip_by.unwrap_or("none"),
         num(k_tf.and_then(da_t), 2), num(k_tf.and_then(da_n), 2), num(k_land.and_then(da_t), 2), num(k_land.and_then(da_n), 2),
@@ -1894,20 +1696,15 @@ dh5_m {} dh5_max_m {} dh5_min_m {} coll_min_1s_mg {} mstop_s {} h_mstop_m {} con
         num(blind_c0, 3), num(blind_c1, 3), num(a0, 3), num(a1, 3), num(vz_mean, 2), num(vz_max, 2), num(h_gain, 2),
         num(dh5, 2), num(dh5_max, 2), num(dh5_min, 2), num(c1s_min, 3), opt(mstop), num(mstop.map(|t| h_at(k_of(t))), 2),
         num(mstop_after_contact.map(secs), 2), num(k_disarm.map(h_at), 2),
-        num(lost.map(|t| h_at(k_of(t))), 2), num(lost.map(|t| st[k_of(t)].truth_vel[2]), 2), num(k_land.map(|k| st[k].truth_vel[2]), 2)
+        num(lost.map(|t| h_at(k_of(t))), 2), num(lost.map(|t| st[k_of(t)].truth_vel_mps[2]), 2), num(k_land.map(|k| st[k].truth_vel_mps[2]), 2)
     );
     format!("{base} {}", ho_extra(scenario, trace, ho, n, td.map(|t| t.t_us), k_stop, lost.or(k_land.map(|k| st[k].t_us))))
 }
 
-/// N2's fields after the `hands_off` line's: crash rule K (shadow) would-fire steps, in the air (true height > 0.3 m, not on
-/// the ground) and the first of each; after first ground contact (to STOP or the end): TD restarts (its held time back to 0
-/// while armed), drops of the idle-floor flag, the first floor step; TD's longest held time in the air; then the mission
-/// plumbing's fields when the scenario has a mission or commands. Fills DUMP2 (one row per step from 2 s before `t_dump`
-/// to 40 s after).
 fn ho_extra(scenario: &Scenario, trace: &Trace, ho: &[HoStep], n: usize, t_contact: Option<u64>, k_stop: Option<usize>, t_dump: Option<u64>) -> String {
     let st = &trace.steps;
     let secs = |t: u64| t as f64 * 1e-6;
-    let h = |k: usize| -st[k].truth_pos[2];
+    let h = |k: usize| -st[k].truth_pos_m[2];
     let at = |k: usize| format!("{:.3}@{:.2}m", secs(st[k].t_us), h(k));
     let fire: Vec<usize> = (0..n).filter(|&k| ho[k].crash).collect();
     let air: Vec<usize> = fire.iter().copied().filter(|&k| h(k) > 0.3 && !st[k].on_ground).collect();
@@ -1935,32 +1732,28 @@ floor_first_after_contact_s {} td_max_air_ms {}",
         if let Some(t0) = t_dump {
             for k in (0..n).filter(|&k| st[k].t_us + 2_000_000 >= t0 && st[k].t_us <= t0 + 40_000_000) {
                 text.push_str(&format!("{:.3},{},{},{:.3},{:.3},{},{:.3},{:.3},{},{},{:.3},{},{:.0},{},{}\n", secs(st[k].t_us), ho[k].state, st[k].mode,
-                    h(k), st[k].truth_vel[2], u8::from(st[k].on_ground), -st[k].nav_d, -st[k].target_d, u8::from(st[k].pos_d_valid),
+                    h(k), st[k].truth_vel_mps[2], u8::from(st[k].on_ground), -st[k].nav_d_m, -st[k].target_d_m, u8::from(st[k].pos_d_valid),
                     u8::from(st[k].vel_d_valid), f64::from(ho[k].coll_n / ho[k].hover.0), u8::from(floor(k)), ho[k].td.0 as f64 * 1e-3,
                     u8::from(ho[k].td.2), u8::from(ho[k].crash)));
             }
         }
         DUMP2.with(|d| *d.borrow_mut() = text);
     }
-    // Part 3 (P2): after the first LAND/BLIND step, the step the fall is stopped (true vz <= 0, down +), its height, the largest
-    // rise after it before contact, the time after it with |vz| < 0.1 m/s above 1 m before contact (hover), and contact.
     if let Some(kl) = (0..n).find(|&k| ho[k].state == 6 || ho[k].state == 8) {
         let kc = trace.touchdowns.iter().find(|t| t.t_us >= st[kl].t_us).map(|t| st[..n].partition_point(|p| p.t_us < t.t_us).min(n - 1));
         let end = kc.unwrap_or(n);
-        let kf = (kl..end).find(|&k| st[k].truth_vel[2] <= 0.0);
+        let kf = (kl..end).find(|&k| st[k].truth_vel_mps[2] <= 0.0);
         let rise = kf.map(|f| (f..end).map(|k| h(k) - h(f)).fold(0.0f64, f64::max));
-        let hov = kf.map(|f| (f..end).filter(|&k| st[k].truth_vel[2].abs() < 0.1 && h(k) > 1.0).count() as f64 * IMU_PERIOD_US as f64 * 1e-6);
+        let hov = kf.map(|f| (f..end).filter(|&k| st[k].truth_vel_mps[2].abs() < 0.1 && h(k) > 1.0).count() as f64 * IMU_PERIOD_US as f64 * 1e-6);
         out.push_str(&format!(" fall_stop_s {} fall_stop_h_m {} rise_after_fall_m {} hover_after_fall_s {} contact_after_land_s {}",
             kf.map_or("none".to_string(), |k| format!("{:.3}", secs(st[k].t_us))), kf.map_or("none".to_string(), |k| format!("{:.2}", h(k))),
             rise.map_or("none".to_string(), |v| format!("{v:.2}")), hov.map_or("none".to_string(), |v| format!("{v:.1}")),
             kc.map_or("none".to_string(), |k| format!("{:.3}", secs(st[k].t_us)))));
     }
-    // Part 3 (P4): the first PILOT step after a TAKEOVER: true horizontal displacement 30 s later and its largest value; and from
-    // the first step after it with the selected mode Position (3), the same.
     if let Some(kp) = (1..n).find(|&k| ho[k].state == 1 && ho[k - 1].state == 2) {
         let drift = |a: usize| {
             let b = st[..n].partition_point(|p| p.t_us < st[a].t_us + 30_000_000).min(n - 1);
-            let d = |k: usize| (st[k].truth_pos[0] - st[a].truth_pos[0]).hypot(st[k].truth_pos[1] - st[a].truth_pos[1]);
+            let d = |k: usize| (st[k].truth_pos_m[0] - st[a].truth_pos_m[0]).hypot(st[k].truth_pos_m[1] - st[a].truth_pos_m[1]);
             format!("{:.3} {:.2} {:.2} {}/{}", secs(st[a].t_us), d(b), (a..=b).map(d).fold(0.0f64, f64::max), st[a].selected, st[a].mode)
         };
         let kq = (kp + 1..n).find(|&k| st[k].selected == 3);
@@ -1977,23 +1770,21 @@ floor_first_after_contact_s {} td_max_air_ms {}",
         let b: Vec<String> = MSN.with(|m| m.borrow().batt.iter().map(|(t, c)| format!("{c}@{:.1}", secs(*t))).collect());
         out.push_str(&format!(" batt_cells {}", if b.is_empty() { "none".to_string() } else { b.join(",") }));
     }
-    // RETURN (campaign part 2): entry, the climb (until the setpoint NE first moves 0.5 m from its value at entry), the leg home,
-    // LAND; home = the TRUE take-off point (0, 0). Heights and distances TRUE.
     if let Some(kr) = (0..n).find(|&k| ho[k].state == 5) {
-        let hd = |k: usize| st[k].truth_pos[0].hypot(st[k].truth_pos[1]);
-        let p0 = [st[kr].truth_pos[0], st[kr].truth_pos[1]];
-        let c0 = st[kr].pos_target_ne;
+        let hd = |k: usize| st[k].truth_pos_m[0].hypot(st[k].truth_pos_m[1]);
+        let p0 = [st[kr].truth_pos_m[0], st[kr].truth_pos_m[1]];
+        let c0 = st[kr].pos_target_ne_m;
         let kre = (kr..n).find(|&k| ho[k].state != 5).unwrap_or(n);
-        let kc = (kr..kre).find(|&k| { let c = st[k].pos_target_ne; c.iter().all(|v| v.is_finite()) && (c[0] - c0[0]).hypot(c[1] - c0[1]) > 0.5 }).unwrap_or(kre);
-        let drift = (kr..kc).map(|k| (st[k].truth_pos[0] - p0[0]).hypot(st[k].truth_pos[1] - p0[1])).fold(0.0f64, f64::max);
+        let kc = (kr..kre).find(|&k| { let c = st[k].pos_target_ne_m; c.iter().all(|v| v.is_finite()) && (c[0] - c0[0]).hypot(c[1] - c0[1]) > 0.5 }).unwrap_or(kre);
+        let drift = (kr..kc).map(|k| (st[k].truth_pos_m[0] - p0[0]).hypot(st[k].truth_pos_m[1] - p0[1])).fold(0.0f64, f64::max);
         let ktop = (kr..kre.max(kr + 1).min(n)).max_by(|&a, &b| h(a).total_cmp(&h(b))).unwrap_or(kr);
-        let car = (kr..kre).filter_map(|k| { let c = st[k].pos_target_ne; c.iter().all(|v| v.is_finite()).then(|| (st[k].nav_ne[0] - c[0]).hypot(st[k].nav_ne[1] - c[1])) }).fold(0.0f64, f64::max);
+        let car = (kr..kre).filter_map(|k| { let c = st[k].pos_target_ne_m; c.iter().all(|v| v.is_finite()).then(|| (st[k].nav_ne_m[0] - c[0]).hypot(st[k].nav_ne_m[1] - c[1])) }).fold(0.0f64, f64::max);
         let tr = st[kr].t_us;
         let tdn = trace.touchdowns.iter().find(|t| t.t_us >= tr);
         let ktd = tdn.map(|t| st[..n].partition_point(|p| p.t_us < t.t_us).min(n - 1));
         let mstop = trace.esc.iter().find(|e| e.0 >= tr && e.1 == [0; 4]).map(|e| e.0);
         let vmean = |lo: f64, hi: f64| {
-            let v: Vec<f64> = (kre..ktd.unwrap_or(n)).filter(|&k| h(k) > lo && h(k) < hi && ho[k].state == 6).map(|k| st[k].truth_vel[2]).collect();
+            let v: Vec<f64> = (kre..ktd.unwrap_or(n)).filter(|&k| h(k) > lo && h(k) < hi && ho[k].state == 6).map(|k| st[k].truth_vel_mps[2]).collect();
             (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
         };
         let o = |v: Option<f64>, p: usize| v.map_or("none".to_string(), |v| format!("{v:.p$}"));
@@ -2002,10 +1793,10 @@ floor_first_after_contact_s {} td_max_air_ms {}",
             " ret_s {:.3} ret_h_entry_m {:.2} ret_d_home_entry_m {:.2} ret_climb_s {:.2} ret_h_climb_end_m {:.2} ret_climb_drift_m {:.2} ret_h_max_m {:.2} \
 ret_top_est_err_m {:.2} ret_leg_s {} ret_exit_state {} ret_exit_s {} ret_d_home_exit_m {} ret_carrot_max_m {:.2} ret_land_vz_hi_ms {} ret_land_vz_lo_ms {} \
 ret_td_s {} ret_td_d_home_m {} ret_td_vz_ms {} ret_mstop_s {} ret_to_stop_s {} ret_contact_to_stop_s {} ret_land_vz_band_ms {}",
-            secs(tr), h(kr), hd(kr), secs(st[kc.min(n - 1)].t_us) - secs(tr), h(kc.min(n - 1)), drift, h(ktop), (-st[ktop].nav_d) - h(ktop),
+            secs(tr), h(kr), hd(kr), secs(st[kc.min(n - 1)].t_us) - secs(tr), h(kc.min(n - 1)), drift, h(ktop), (-st[ktop].nav_d_m) - h(ktop),
             o((kre > kc).then(|| secs(st[kre.min(n - 1)].t_us) - secs(st[kc.min(n - 1)].t_us)), 2), after,
             if kre < n { format!("{:.3}", secs(st[kre].t_us)) } else { "none".to_string() }, o((kre < n).then(|| hd(kre)), 2), car,
-            o(vmean(10.5, 1e9), 2), o(vmean(0.5, 9.5), 2), o(tdn.map(|t| secs(t.t_us)), 3), o(ktd.map(hd), 2), o(tdn.map(|t| t.velocity_ms[2]), 2),
+            o(vmean(10.5, 1e9), 2), o(vmean(0.5, 9.5), 2), o(tdn.map(|t| secs(t.t_us)), 3), o(ktd.map(hd), 2), o(tdn.map(|t| t.velocity_mps[2]), 2),
             o(mstop.map(secs), 3), o(mstop.map(|m| secs(m) - secs(tr)), 2), o(mstop.zip(tdn).map(|(m, t)| secs(m) - secs(t.t_us)), 2),
             o(if kre < n { vmean(11.0, h(kre) - 2.0) } else { None }, 2)));
     } else {
@@ -2023,8 +1814,6 @@ ret_td_s {} ret_td_d_home_m {} ret_td_vz_ms {} ret_mstop_s {} ret_to_stop_s {} r
         let cmds: Vec<String> = m.cmds.iter().map(|(t, c, r)| format!("{c}@{:.3}:{r}", secs(*t))).collect();
         let list = |v: Vec<String>| if v.is_empty() { "none".to_string() } else { v.join(",") };
         out.push_str(&format!(" msn_uploads {} msn_cmds {}", list(ups), list(cmds)));
-        // From the LAST accepted Start, with the list uploaded before it. The firmware's arrival at waypoint i: the step its
-        // leg index leaves i for i + 1, or (the last) AUTO -> another state with the leg at the last index.
         let t_go = m.cmds.iter().rev().find(|c| c.1 == "start" && c.2 == "accepted").map(|c| c.0);
         let wps: Vec<[f64; 3]> = t_go.and_then(|tg| m.uploads.iter().rev().find(|u| u.0 <= tg)).map_or(Vec::new(), |u| u.8.clone());
         let nw = wps.len();
@@ -2033,13 +1822,13 @@ ret_td_s {} ret_td_d_home_m {} ret_td_vz_ms {} ret_mstop_s {} ret_to_stop_s {} r
         let mut land_at = "none".to_string();
         let k_go = t_go.map(|t| st[..n].partition_point(|p| p.t_us < t).min(n - 1));
         if let Some(k0) = k_go.filter(|_| nw > 0) {
-            let off = [st[k0].truth_pos[0] - st[k0].nav_ne[0], st[k0].truth_pos[1] - st[k0].nav_ne[1]];
-            let off_h = (-st[k0].nav_d) - h(k0);
-            let yaw0 = yaw_of(st[k0].truth_q);
-            let seg = |i: usize| (if i == 0 { [st[k0].truth_pos[0], st[k0].truth_pos[1]] } else { [wps[i - 1][0], wps[i - 1][1]] }, [wps[i][0], wps[i][1]]);
+            let off = [st[k0].truth_pos_m[0] - st[k0].nav_ne_m[0], st[k0].truth_pos_m[1] - st[k0].nav_ne_m[1]];
+            let off_h = (-st[k0].nav_d_m) - h(k0);
+            let yaw0 = yaw_of(st[k0].truth_quat);
+            let seg = |i: usize| (if i == 0 { [st[k0].truth_pos_m[0], st[k0].truth_pos_m[1]] } else { [wps[i - 1][0], wps[i - 1][1]] }, [wps[i][0], wps[i][1]]);
             let xtd = |k: usize, i: usize| {
                 let (a, b) = seg(i);
-                let p = [st[k].truth_pos[0], st[k].truth_pos[1]];
+                let p = [st[k].truth_pos_m[0], st[k].truth_pos_m[1]];
                 let (sx, sy) = (b[0] - a[0], b[1] - a[1]);
                 let l2 = sx * sx + sy * sy;
                 let u = if l2 > 0.0 { (((p[0] - a[0]) * sx + (p[1] - a[1]) * sy) / l2).clamp(0.0, 1.0) } else { 0.0 };
@@ -2060,33 +1849,32 @@ ret_td_s {} ret_td_d_home_m {} ret_td_vz_ms {} ret_mstop_s {} ret_to_stop_s {} r
                     if let Some(i) = ho[k].leg.map(usize::from).filter(|&i| i < nw) {
                         xt[i] = xt[i].max(xtd(k, i));
                     }
-                    let c = st[k].pos_target_ne;
+                    let c = st[k].pos_target_ne_m;
                     if c.iter().all(|v| v.is_finite()) {
-                        car_e = car_e.max((st[k].nav_ne[0] - c[0]).hypot(st[k].nav_ne[1] - c[1]));
-                        car_t = car_t.max((st[k].truth_pos[0] - c[0] - off[0]).hypot(st[k].truth_pos[1] - c[1] - off[1]));
+                        car_e = car_e.max((st[k].nav_ne_m[0] - c[0]).hypot(st[k].nav_ne_m[1] - c[1]));
+                        car_t = car_t.max((st[k].truth_pos_m[0] - c[0] - off[0]).hypot(st[k].truth_pos_m[1] - c[1] - off[1]));
                     }
-                    if st[k].target_d.is_finite() {
-                        sag = sag.max((-st[k].target_d - off_h) - h(k));
+                    if st[k].target_d_m.is_finite() {
+                        sag = sag.max((-st[k].target_d_m - off_h) - h(k));
                     }
-                    hdg = hdg.max(wrap_pi(yaw_of(st[k].truth_q) - yaw0).to_degrees().abs());
+                    hdg = hdg.max(wrap_pi(yaw_of(st[k].truth_quat) - yaw0).to_degrees().abs());
                 }
                 if !landed_once && (ho[k].state == 6 || ho[k].state == 8) {
                     landed_once = true;
                     let i = ho[k - 1].leg.map(usize::from).filter(|&i| i < nw);
-                    let c = st[k - 1].pos_target_ne;
+                    let c = st[k - 1].pos_target_ne_m;
                     land_at = format!("{:.3}:xt{}:carrot_true{}", secs(st[k].t_us), i.map_or("none".to_string(), |i| format!("{:.2}", xtd(k, i))),
-                        if c.iter().all(|v| v.is_finite()) { format!("{:.2}", (st[k].truth_pos[0] - c[0] - off[0]).hypot(st[k].truth_pos[1] - c[1] - off[1])) } else { "none".to_string() });
+                        if c.iter().all(|v| v.is_finite()) { format!("{:.2}", (st[k].truth_pos_m[0] - c[0] - off[0]).hypot(st[k].truth_pos_m[1] - c[1] - off[1])) } else { "none".to_string() });
                 }
             }
         }
         let tk = |k: usize| secs(st[k].t_us);
         let o = |v: Option<f64>, p: usize| v.map_or("none".to_string(), |v| format!("{v:.p$}"));
         let t_arr: Vec<Option<f64>> = arr.iter().map(|k| k.map(tk)).collect();
-        let d_arr: Vec<String> = (0..nw).map(|i| o(arr[i].map(|k| (st[k].truth_pos[0] - wps[i][0]).hypot(st[k].truth_pos[1] - wps[i][1])), 2)).collect();
+        let d_arr: Vec<String> = (0..nw).map(|i| o(arr[i].map(|k| (st[k].truth_pos_m[0] - wps[i][0]).hypot(st[k].truth_pos_m[1] - wps[i][1])), 2)).collect();
         let herr: Vec<String> = (0..nw).map(|i| o(arr[i].map(|k| h(k) - wps[i][2]), 2)).collect();
         let legt: Vec<String> = (0..nw).map(|i| o(t_arr[i].zip(if i == 0 { t_go.map(secs) } else { t_arr[i - 1] }).map(|(a, b)| a - b), 1)).collect();
-        // The largest true horizontal speed in a hands-off state (not PILOT, not STOP), armed.
-        let vh = (0..n).filter(|&k| !matches!(ho[k].state, 1 | 7) && st[k].armed).map(|k| st[k].truth_vel[0].hypot(st[k].truth_vel[1])).fold(0.0f64, f64::max);
+        let vh = (0..n).filter(|&k| !matches!(ho[k].state, 1 | 7) && st[k].armed).map(|k| st[k].truth_vel_mps[0].hypot(st[k].truth_vel_mps[1])).fold(0.0f64, f64::max);
         let mut modes: Vec<String> = Vec::new();
         let mut codes: Vec<String> = Vec::new();
         let mut legs: Vec<String> = Vec::new();
@@ -2117,20 +1905,15 @@ fn firmware_text() -> String {
     format!("firmware {}{dirty}", &commit[..commit.len().min(12)])
 }
 
-/// One judged run.
 struct Outcome {
     summary: Vec<String>,
     checks: Vec<Check>,
     notes: Vec<String>,
-    /// The shadow's line, with `--shadow`.
     shadow: Option<String>,
-    /// The `steer` line, with `--estimator`.
     steer: Option<String>,
-    /// The `hands_off` line.
     hands_off: Option<String>,
 }
 
-/// The cell of a matrix run: its name and the values of its axes, for the plant, the sensors and the log.
 struct Run<'a> {
     cell: &'a Cell,
     map: Map,
@@ -2138,8 +1921,6 @@ struct Run<'a> {
     ground: Ground,
 }
 
-/// One run of `scenario` at `point` (None = the card as it is) and the cell's axis values; writes the log to `out`
-/// when `keep` or when a check fails.
 #[allow(clippy::too_many_arguments, reason = "one run takes the card, the environment, the scenario and each per-cell option of the campaign grid as its own argument")]
 fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option<Point>, cell: Option<&Run>, out: &Path,
     keep: bool, shadow: Option<ShadowKind>, steer_cfg: Option<SteerCfg>, preroll: Option<u64>, windows: &[(u64, u64)]) -> Result<Outcome, String> {
@@ -2176,22 +1957,21 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
     let initial = Truth {
         t_us: 0,
         position_m: scenario.position_ned_m,
-        velocity_ms: scenario.velocity_ned_ms,
-        attitude: scenario.attitude,
+        velocity_mps: scenario.velocity_ned_mps,
+        attitude_quat: scenario.attitude_quat,
         rates_rads: scenario.rates_rads,
-        accel_ms2: [0.0; 3],
-        ang_accel_rads2: [0.0; 3],
+        accel_mps2: [0.0; 3],
+        ang_accel_rad_per_s2: [0.0; 3],
         on_ground: false,
         settling: false,
         reaction: Reaction::default(),
     };
     let backend = NativeBackend::with_start(&plant_card, initial, scenario.start)?.with_settle(scenario.settle_s);
-    // The cell's fixed IMU1 bias replaces the card's vector; IMU2 and the flight code are untouched.
     let mut imu1_profile = plant_card.imu1.clone();
     if let Some(b) = ground.imu1_gyro_bias_rads {
         imu1_profile.gyro_bias.v = Some(b);
     }
-    if let Some(b) = ground.imu1_accel_bias_ms2 {
+    if let Some(b) = ground.imu1_accel_bias_mps2 {
         imu1_profile.accel_bias.v = Some(b);
     }
     let imu1 = ImuModel::new("imu1", &imu1_profile, env, Rng::new(seed, STREAM_IMU1))?;
@@ -2202,8 +1982,7 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
         Some(l) => slow.with_gnss_latency_s(l),
         None => slow,
     };
-    // Wind for this step is the mean only; gusts come in step 7.
-    let wind = match air.wind_ned_ms {
+    let wind = match air.wind_ned_mps {
         Some(w) => w,
         None => env.wind_mean_ned.v.ok_or("wind.mean_ned is \"ask\"")?,
     };
@@ -2237,7 +2016,6 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             log.msg(0, &format!("ground {} {part}", r.cell.ground + 1));
         }
     }
-    // The pilot's idea of the stick map comes from the card as it is, never from a spread point.
     let mut pilot = match scenario.pilot {
         Some(p) => Some(Pilot::new(card, env, p, scenario.phases.clone())?),
         None => None,
@@ -2247,11 +2025,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     }
 
     let ticks = (scenario.duration_s * 1e6 / TICK_US as f64).round() as u64;
-    // The flight code with the compiled card and the default tuning, as on the board.
     let handshake: &'static Handshake = Box::leak(Box::new(Handshake::new()));
-    // The sim has no boot sequence and no core 0, so the runner plays core 0's part: it sets the arming permit once,
-    // before the first flight step (the board sets it after its boot, when IMU1 and the ESCs are healthy and nothing
-    // is running; the pre-arm rule is checked on the board, not here).
     handshake.set_permit(true);
     let mut tuning = Tuning::DEFAULT;
     if let Some(s) = NOAID_SIGMA.get() {
@@ -2268,7 +2042,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             _ => tuning.psc_velz_i_per_s2 = *v,
         }
     }
-    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_ms: wind };
+    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_mps: wind };
     let mut shadow: Option<Box<dyn Slot>> = match shadow {
         None => None,
         Some(ShadowKind::MahonyBaro) => Some(Box::new(Shadow::new(&tuning))),
@@ -2298,8 +2072,8 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let vert: &'static mut Eskf = Box::leak(Box::new(Eskf::with_aiding(&t, Aiding::ImuBaro).map_err(|e| format!("Eskf (vertical): {e:?}"))?));
             let h = EskfSteer::new(core, &t).map_err(|e| format!("EskfSteer: {e:?}"))?;
             let mix = SteerMix::new(h, vert);
-            let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
-            let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.rad as f32));
+            let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
+            let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
             let est = Mix3 { mix, info: info3.clone(), inject, hold, last_yaw: None };
             let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
@@ -2319,35 +2093,31 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     };
 
     trace.weight_n = plant_card.mass.mass.v.unwrap_or(f64::NAN) * env.gravity.v.unwrap_or(f64::NAN);
-    trace.thrust_scale = point.map_or(1.0, |p| p.kf_scale)
-        * scenario.thrust_gain.map_or(1.0, |(_, _, g0, g1)| if g0 == g1 { g0 } else { f64::NAN });
+    trace.thrust_scale_ratio = point.map_or(1.0, |p| p.kf_scale_ratio)
+        * scenario.thrust_gain.map_or(1.0, |ThrustGain { from_ratio: g0, to_ratio: g1, .. }| if g0 == g1 { g0 } else { f64::NAN });
     let in_force = PARAM_GAINS.get().map_or(tuning, |g| tuning.with_gains(*g));
     trace.rate_imax_nm = in_force.atc_rat_imax_nm.map(f64::from);
     trace.angle_p_per_s = f64::from(in_force.atc_ang_rp_p_per_s);
     trace.angle_max_rad = f64::from(in_force.angle_max_rad);
-    trace.battery_end_us = scenario.battery.0.last().map_or(0, |r| r.0);
+    trace.battery_end_us = scenario.battery.volts.last().map_or(0, |r| r.t_us);
     if let Some(p) = &pilot {
         trace.phases = p.timeline().to_vec();
-        // The nominal cell changes nothing of the card, the environment or the scenario's ground.
         let same = |set: Option<f64>, card: Option<f64>| set.is_none_or(|x| Some(x) == card);
         let same3 = |set: Option<[f64; 3]>, card: Option<[f64; 3]>| set.is_none_or(|x| Some(x) == card);
         trace.nominal = scenario.payload.is_empty()
-            && point.is_none_or(|q| q.kf_scale == 1.0 && q.inertia_scale == 1.0 && q.lag_s.is_none())
-            && same(map.speed_at_level_min, card.propulsion.speed_at_level_min.v)
-            && same(air.drag_rotor_linear, card.drag_rotor_linear.v)
-            && same3(air.wind_ned_ms, env.wind_mean_ned.v)
+            && point.is_none_or(|q| q.kf_scale_ratio == 1.0 && q.inertia_scale_ratio == 1.0 && q.lag_s.is_none())
+            && same(map.speed_at_level_min_rads, card.propulsion.speed_at_level_min.v)
+            && same(air.drag_rotor_linear_meas, card.drag_rotor_linear.v)
+            && same3(air.wind_ned_mps, env.wind_mean_ned.v)
             && same3(ground.imu1_gyro_bias_rads, card.imu1.gyro_bias.v)
-            && same3(ground.imu1_accel_bias_ms2, card.imu1.accel_bias.v)
+            && same3(ground.imu1_accel_bias_mps2, card.imu1.accel_bias.v)
             && ground.roll_pitch_deg.is_none_or(|rp| rp == [0.0, 0.0]);
     }
     let (checks, mut notes) = judge(&scenario.verdict, &trace);
-    for &(t_us, old_n, new_n) in &trace.adoptions {
+    for &Adoption { t_us, old_n, new_n } in &trace.adoptions {
         notes.push(format!("HOVREF t_s {:.3} {:.3} -> {:.3} N adopted", t_us as f64 * 1e-6, old_n, new_n));
     }
     if let Some(st) = &steer {
-        // One note per backend touchdown (the verdict's touchdown is the first after its first rise through
-        // airborne_m: verdict.rs takeoff_land, t_td; the INFO note names it): the truth state before the hold
-        // (backend.rs Touchdown) and the steering estimator's tilt error over the 2 s before it.
         for d in &trace.touchdowns {
             let w: Vec<f64> = st.hist.iter().filter(|(t, _)| *t <= d.t_us && *t + 2_000_000 > d.t_us).map(|h| h.1).collect();
             let deg = f64::to_degrees;
@@ -2357,7 +2127,7 @@ vh_ms {:.4} vz_ms {:.4}",
                 d.t_us as f64 * 1e-6, deg(w.iter().copied().fold(0.0, f64::max)),
                 deg(w.iter().sum::<f64>() / w.len().max(1) as f64), w.len(),
                 deg(d.rates_rads.iter().map(|r| r * r).sum::<f64>().sqrt()), deg(d.tilt_rad),
-                d.velocity_ms[0].hypot(d.velocity_ms[1]), d.velocity_ms[2]));
+                d.velocity_mps[0].hypot(d.velocity_mps[1]), d.velocity_mps[2]));
         }
     }
     let gains_line = PARAM_GAINS.get().map(|g| {
@@ -2382,14 +2152,14 @@ vh_ms {:.4} vz_ms {:.4}",
         format!("records       MSG {}, IMU {}, TRU {}, ROT {}, NAV/SETP/DMD/MOT {} each, RCS {}",
             c.msg, c.imu, c.tru, c.rot, c.step, c.rcs),
         format!("final position NED {:.4?} m", last.position_m),
-        format!("final velocity NED {:.4?} m/s", last.velocity_ms),
+        format!("final velocity NED {:.4?} m/s", last.velocity_mps),
         if kept { format!("log           {}", out.display()) } else { "log           not kept (every check passed)".to_string() },
     ];
     summary.extend(gains_line);
     if let Some(p) = &pilot {
         summary.push(format!("records       GND {}, PIL {}", c.gnd, c.pil));
         summary.push(format!("pilot         full collective / m g = {:.4} (nominal card)", p.full_ratio()));
-        let (c_lift, at_switch) = p.lift_ratios();
+        let (c_lift, at_switch) = (p.c_lift_ratio(), p.at_switch_ratio());
         summary.push(format!(
             "pilot         thrust ratio at lift-off seen (c_lift) {:.4}, at the ramp-to-height switch {:.4}",
             c_lift.unwrap_or(f64::NAN),
@@ -2410,7 +2180,6 @@ vh_ms {:.4} vz_ms {:.4}",
         let name = cell.map_or(format!("{}-seed{seed}", scenario.name), |r| r.cell.name.clone());
         DUMP2.with(|d| std::fs::write(Path::new(&dir).join(format!("{}-{name}.csv", scenario.name)), d.borrow().as_bytes())).map_err(|e| format!("MARV_HO_DUMP2: {e}"))?;
     }
-    // `MARV_HO_DUMP=<dir>`: one CSV per run of every flight step from 2 s before the stick loss to 25 s after it.
     if let (Ok(dir), Some(&(lost, _))) = (std::env::var("MARV_HO_DUMP"), scenario.rc_lost.first()) {
         let name = cell.map_or(format!("{}-seed{seed}", scenario.name), |r| r.cell.name.clone());
         let mut text = String::from("t_s,state,tf,vel_ne,pos_ne,heading,pos_covered,pos_d,vel_d,nav_vn,nav_ve,true_vn,true_ve,true_n,true_e,true_h,gated,anchor\n");
@@ -2420,13 +2189,11 @@ vh_ms {:.4} vz_ms {:.4}",
             }
             text.push_str(&format!("{:.5},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{}\n", p.t_us as f64 * 1e-6, h.state,
                 u8::from(h.tf), u8::from(h.vne), u8::from(h.pne), u8::from(h.hdg), u8::from(p.position_covered), u8::from(p.pos_d_valid),
-                u8::from(p.vel_d_valid), h.nav_v[0], h.nav_v[1], p.truth_vel[0], p.truth_vel[1], p.truth_pos[0], p.truth_pos[1],
-                -p.truth_pos[2], h.gated, u8::from(h.anchor.is_some())));
+                u8::from(p.vel_d_valid), h.nav_v[0], h.nav_v[1], p.truth_vel_mps[0], p.truth_vel_mps[1], p.truth_pos_m[0], p.truth_pos_m[1],
+                -p.truth_pos_m[2], h.gated, u8::from(h.anchor.is_some())));
         }
         std::fs::write(Path::new(&dir).join(format!("{name}.csv")), text).map_err(|e| format!("MARV_HO_DUMP: {e}"))?;
     }
-    // `MARV_MS_CSV=<dir>` (N19 smoke): one CSV per run, every 8th flight step (10 ms) and every step whose state code changes:
-    // state, mode, leg, armed, motors running (any ESC level above 0 at that time), truth position (h up) and velocity (NED).
     if let Ok(dir) = std::env::var("MARV_MS_CSV") {
         let name = cell.map_or(format!("{}-seed{seed}", scenario.name), |r| r.cell.name.clone());
         let mut text = String::from("t_s,state,mode,leg,armed,motors,on_ground,true_n,true_e,true_h,true_vn,true_ve,true_vd\n");
@@ -2439,8 +2206,8 @@ vh_ms {:.4} vz_ms {:.4}",
             let i = trace.esc.partition_point(|e| e.0 <= p.t_us);
             let motors = i > 0 && trace.esc[i - 1].1.iter().any(|&l| l > 0);
             text.push_str(&format!("{:.4},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n", p.t_us as f64 * 1e-6, h.state, p.mode,
-                h.leg.map_or(-1, i32::from), u8::from(p.armed), u8::from(motors), u8::from(p.on_ground), p.truth_pos[0], p.truth_pos[1],
-                -p.truth_pos[2], p.truth_vel[0], p.truth_vel[1], p.truth_vel[2]));
+                h.leg.map_or(-1, i32::from), u8::from(p.armed), u8::from(motors), u8::from(p.on_ground), p.truth_pos_m[0], p.truth_pos_m[1],
+                -p.truth_pos_m[2], p.truth_vel_mps[0], p.truth_vel_mps[1], p.truth_vel_mps[2]));
         }
         std::fs::write(Path::new(&dir).join(format!("{name}.csv")), text).map_err(|e| format!("MARV_MS_CSV: {e}"))?;
     }
@@ -2458,8 +2225,6 @@ vh_ms {:.4} vz_ms {:.4}",
     Ok(Outcome { summary, checks, notes, shadow: shadow.map(|s| s.line()), steer, hands_off })
 }
 
-/// What `--spread` refuses before any run: a value outside a card range, or a slope on a scenario in the air. The
-/// first cell of each distinct fault is named.
 fn refusals(spread: &Spread, scenarios: &[Scenario], cells: &[Cell], card: &Card, env: &Env) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -2478,7 +2243,6 @@ fn refusals(spread: &Spread, scenarios: &[Scenario], cells: &[Cell], card: &Card
     out
 }
 
-/// Why a run did not finish: a usage error (exit 2) or any other error (exit 1).
 enum Failure {
     Usage(String),
     Error(String),
@@ -2496,13 +2260,12 @@ impl From<&str> for Failure {
     }
 }
 
-/// What `--preroll` accepts: an air start at rest, with no pilot (the pre-roll's RC is the script's first row).
 fn preroll_ok(sc: &Scenario) -> Result<(), String> {
     let at = |m: &str| format!("--preroll: scenario {} {m}", sc.name);
     if !matches!(sc.start, Start::Air | Start::AirOverGround) || sc.pilot.is_some() {
         return Err(at("is a ground start or has a pilot; it has its own ground phase"));
     }
-    if sc.velocity_ned_ms != [0.0; 3] || sc.rates_rads != [0.0; 3] {
+    if sc.velocity_ned_mps != [0.0; 3] || sc.rates_rads != [0.0; 3] {
         return Err(at("has a non-zero initial velocity or rate"));
     }
     if row_at(&sc.rc_script, 0).arm {
@@ -2511,11 +2274,9 @@ fn preroll_ok(sc: &Scenario) -> Result<(), String> {
     Ok(())
 }
 
-/// `Ok(true)` when every check passed.
 fn go(args: &Args) -> Result<bool, Failure> {
     let join = |errs: Vec<String>| errs.join("\n");
     let card = Card::load(&args.card).map_err(join)?;
-    // The constants compiled into the flight code and the card the plant reads must be the same file.
     if marv_card::CARD_SHA256 != card.sha256 {
         return Err(format!(
             "card {} (sha256 {}) is not the card compiled into the firmware constants (sha256 {}); rebuild",
@@ -2526,7 +2287,6 @@ fn go(args: &Args) -> Result<bool, Failure> {
     let env = match &args.home {
         None => Env::load(&args.env).map_err(join)?,
         Some(home) => {
-            // Only a git-ignored override is read, so the private origin cannot be one that is committed.
             marv_card::check_home_override(&args.env, &home.to_string_lossy())?;
             Env::load_with_home(&args.env, home).map_err(join)?
         }
@@ -2584,7 +2344,6 @@ fn go(args: &Args) -> Result<bool, Failure> {
                 println!("gnd{}  {}", i + 1, if parts.is_empty() { "card".to_string() } else { parts.join("; ") });
             }
             let width = cells.iter().map(|c| c.name.len()).max().unwrap_or(0);
-            // (check name, cells where it failed, cells where it was judged), in order of first appearance.
             let mut counts: Vec<(String, usize, usize)> = Vec::new();
             let mut passed = 0;
             let mut cell_pass: Vec<bool> = Vec::new();
@@ -2696,7 +2455,6 @@ fn main() -> ExitCode {
 mod tests {
     use super::tilt_err;
 
-    /// Z-Y-X quaternion [w, x, y, z] from roll, pitch, yaw (rad).
     fn q(roll: f64, pitch: f64, yaw: f64) -> [f64; 4] {
         let (cr, sr, cp, sp, cy, sy) = ((roll / 2.0).cos(), (roll / 2.0).sin(), (pitch / 2.0).cos(), (pitch / 2.0).sin(),
             (yaw / 2.0).cos(), (yaw / 2.0).sin());

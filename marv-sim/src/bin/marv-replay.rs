@@ -1,5 +1,3 @@
-//! `marv-replay`: replays a flown flight log (`.BIN`) through the flight code's own estimators and checks them against
-//! what the board logged. See `--help` and the README.
 
 use fw_flight::eskf::{Aiding, Eskf, EskfStats, Nki};
 use fw_flight::eskf_out::EskfSteer;
@@ -39,36 +37,28 @@ Tuning::notch_harmonics (default 3, as built). --notch-fs HZ is the sample rate 
 (default 800.0 = 1e6 / 1250 us, the board's configured IMU1 period); the metric always uses the measured 803.86 Hz.
 ";
 
-/// When the estimator is told the armed state: the steering estimator gets the gate's state after the previous step
-/// (`Flight::step`), the shadow the state after the same step (`Flight::step_with_shadow`).
 #[derive(Clone, Copy, PartialEq)]
 enum ArmedAt {
     Before,
     After,
 }
 
-/// An estimator the replay can run, with its counters if it has any.
 trait Replayed: Estimator {
     fn eskf_stats(&self) -> Option<EskfStats> {
         None
     }
-    /// Gyro bias (rad/s) and accelerometer bias (m/s^2).
     fn biases(&self) -> Option<([f32; 3], [f32; 3])> {
         None
     }
-    /// This step's NKI records (`--nki`).
     fn nki(&self) -> Vec<Nki> {
         Vec::new()
     }
-    /// Extra CSV columns of this estimator after this step (`eskf3out`): tracking errors, T_d, counters.
     fn extras(&self) -> Option<[f32; 9]> {
         None
     }
 }
 impl Replayed for Mahony {}
 impl Replayed for MahonyBaro {}
-/// `eskf3out`: the output predictor around its own `Eskf::new` core. The core is leaked: the wrapper borrows it for
-/// the life of the process (the board builds it as a static).
 impl Replayed for EskfSteer<'static> {
     fn eskf_stats(&self) -> Option<EskfStats> {
         Some(*self.core().stats())
@@ -100,11 +90,8 @@ struct Row {
     armed_at: ArmedAt,
     est: Box<dyn Replayed>,
     nav: Vec<NavState>,
-    /// Gyro and accelerometer bias after each step, for the estimators that have them.
     bias: Vec<[f32; 6]>,
-    /// NKI records of every step (`--nki`, eskf3 only).
     nki: Vec<Nki>,
-    /// `Replayed::extras` after every step (`eskf3out`).
     extra: Vec<[f32; 9]>,
 }
 
@@ -112,8 +99,6 @@ fn row(name: &'static str, armed_at: ArmedAt, est: Box<dyn Replayed>) -> Row {
     Row { name, armed_at, est, nav: Vec::new(), bias: Vec::new(), nki: Vec::new(), extra: Vec::new() }
 }
 
-/// The estimators to run: one line each.
-/// `steer_eskf2`: eskf2 steers (the state after the previous step, as `Flight::step` sets it); else it is a shadow.
 fn table(t: &Tuning, steer_eskf2: bool, steer_eskf3: bool) -> Vec<Row> {
     vec![
         row("Mahony", ArmedAt::Before, Box::new(Mahony::new(t))),
@@ -135,34 +120,19 @@ struct Args {
     out: PathBuf,
     every: usize,
     opts: StreamOpts,
-    /// `--noaid-sigma`: replaces `Tuning::nav_noaid_sigma_m` (the armed no-aid position hold's sigma) in every estimator.
     noaid: Option<f32>,
-    /// `--no-baro-from-armed N`: from the N-th arming on, no barometer sample reaches any estimator.
     no_baro_from_armed: Option<usize>,
-    /// `--gps-delay-ms MS`: replaces `Tuning::nav_gps_delay_us` in every estimator.
-    gps_delay_ms: Option<f32>,
-    /// `--gps-min-rate-hz HZ`: replaces `Tuning::nav_gps_min_rate_hz` in every estimator.
+    gps_delay_millis: Option<f32>,
     gps_min_rate_hz: Option<f32>,
-    /// `--no-mag`: no compass sample reaches any estimator.
     no_mag: bool,
-    /// `--nki`: also write `eskf3_nki.csv` (the filter's NKI records: t_us, src, ok, innovation, variance).
     nki: bool,
-    /// `--steering mahony-baro|eskf2`: which estimator steered on the board (default: read from the log).
     steering: Option<bool>,
-    /// `--steering eskf3`: eskf3out is the steering estimator of the log (armed state after the previous step). No flown log
-    /// has it yet; the old rows' steering is then read from the log as without the option.
     steer_eskf3: bool,
-    /// `--veld`: also run `eskf2vd`, ESKF2 with the GPS VelD option (`Eskf::with_gps_vd`, Amendment V), armed as eskf2.
     veld: bool,
-    /// `--holdout-vd-odd`: the `eskf2vd` row is handed the odd GNSS epochs (`seq` odd) without a velocity; no other row sees a difference.
     holdout_vd_odd: bool,
-    /// `--vd-sigma M_S`: replaces `Tuning::nav_gps_vd_sigma_ms` for the `eskf2vd` row only.
     vd_sigma: Option<f32>,
-    /// `--notch`: replay the log's NAV rates and ESC eRPM through the firmware's notch and D path (no estimators).
     notch: bool,
-    /// `--notch-harmonics N`: `Tuning::notch_harmonics` for `--notch` (1 or 3).
     notch_harmonics: usize,
-    /// `--notch-fs HZ`: the `fs_hz` of `CascadedPid::new` for `--notch` (default 800.0, the board's).
     notch_fs: f32,
 }
 
@@ -171,13 +141,13 @@ fn parse_args() -> Result<Args, String> {
     let mut every = 8usize;
     let mut noaid = None;
     let mut no_baro_from_armed = None;
-    let (mut gps_delay_ms, mut gps_min_rate_hz, mut no_mag, mut nki) = (None, None, false, false);
+    let (mut gps_delay_millis, mut gps_min_rate_hz, mut no_mag, mut nki) = (None, None, false, false);
     let mut steering = None;
     let mut steer_eskf3 = false;
     let (mut veld, mut holdout_vd_odd) = (false, false);
     let mut vd_sigma = None;
     let (mut notch, mut notch_harmonics, mut notch_fs) = (false, 3usize, 800.0f32);
-    let mut opts = StreamOpts { imu_period_us: None, expected_cli: None };
+    let mut opts = StreamOpts { imu_period_us: None, expected_cli_any: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -192,7 +162,7 @@ fn parse_args() -> Result<Args, String> {
                 no_baro_from_armed = Some(it.next().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).ok_or("--no-baro-from-armed N (N >= 1)")?)
             }
             "--gps-delay-ms" => {
-                gps_delay_ms = Some(it.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).ok_or("--gps-delay-ms MS")?)
+                gps_delay_millis = Some(it.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).ok_or("--gps-delay-ms MS")?)
             }
             "--gps-min-rate-hz" => {
                 gps_min_rate_hz = Some(it.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).ok_or("--gps-min-rate-hz HZ")?)
@@ -222,14 +192,14 @@ fn parse_args() -> Result<Args, String> {
                     .split(',')
                     .map(|x| x.parse().map_err(|_| "--mag-expected: four numbers"))
                     .collect::<Result<_, _>>()?;
-                opts.expected_cli = Some(v.try_into().map_err(|_| "--mag-expected: four numbers")?);
+                opts.expected_cli_any = Some(v.try_into().map_err(|_| "--mag-expected: four numbers")?);
             }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a),
         }
     }
     let [log, out]: [String; 2] = pos.try_into().map_err(|_| "usage: marv-replay <log.BIN> <outdir> [options]; --help")?;
-    Ok(Args { log: log.into(), out: out.into(), every, opts, noaid, no_baro_from_armed, gps_delay_ms, gps_min_rate_hz, no_mag, nki, steering, steer_eskf3, veld, holdout_vd_odd, vd_sigma, notch, notch_harmonics, notch_fs })
+    Ok(Args { log: log.into(), out: out.into(), every, opts, noaid, no_baro_from_armed, gps_delay_millis, gps_min_rate_hz, no_mag, nki, steering, steer_eskf3, veld, holdout_vd_odd, vd_sigma, notch, notch_harmonics, notch_fs })
 }
 
 fn bits(v: &Valid) -> [u8; 7] {
@@ -282,10 +252,8 @@ fn write_csv(path: &std::path::Path, stream: &Stream, nav: &[NavState], bias: &[
     w.flush()
 }
 
-/// Angle between two attitudes, degrees.
 fn angle_deg(a: [f32; 4], b: [f32; 4]) -> f64 {
     let (a, b) = (a.map(f64::from), b.map(f64::from));
-    // conj(a) * b
     let w = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
     let x = a[0] * b[1] - a[1] * b[0] - a[2] * b[3] + a[3] * b[2];
     let y = a[0] * b[2] + a[1] * b[3] - a[2] * b[0] - a[3] * b[1];
@@ -293,7 +261,6 @@ fn angle_deg(a: [f32; 4], b: [f32; 4]) -> f64 {
     (2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs())).to_degrees()
 }
 
-/// Angle between the body-frame down directions of two attitudes (their tilt difference), degrees.
 fn tilt_deg(a: [f32; 4], b: [f32; 4]) -> f64 {
     let down = |q: [f32; 4]| {
         let [w, x, y, z] = q.map(f64::from);
@@ -305,13 +272,11 @@ fn tilt_deg(a: [f32; 4], b: [f32; 4]) -> f64 {
     (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt().atan2(dot).to_degrees()
 }
 
-/// The attitude difference as [angle, tilt part, rest (yaw)] in degrees.
 fn att_diff(a: [f32; 4], b: [f32; 4]) -> [f64; 3] {
     let (ang, tilt) = (angle_deg(a, b), tilt_deg(a, b));
     [ang, tilt, (ang * ang - tilt * tilt).max(0.0).sqrt()]
 }
 
-/// Armed intervals as (first armed step time, last armed step time), us.
 fn intervals(stream: &Stream) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = Vec::new();
     let mut prev = false;
@@ -329,8 +294,6 @@ fn intervals(stream: &Stream) -> Vec<(u64, u64)> {
     v
 }
 
-/// What the handed GNSS epochs look like to the Eskf's acceptance (5c), in the order of `Eskf::gnss_arrival`'s checks:
-/// the epochs the acceptance refuses are the ones its `gps_unaccepted` counts.
 fn gnss_diagnostics(stream: &Stream, t: &Tuning) {
     let max_interval_us = 1e6 / t.nav_gps_min_rate_hz;
     let (mut n, mut nofix, mut nostd, mut slow, mut first) = (0, 0, 0, 0, 0);
@@ -361,7 +324,6 @@ fn gnss_diagnostics(stream: &Stream, t: &Tuning) {
 
 const SETTLE_US: u64 = 10_000_000;
 
-/// One comparison: the quantities' names and, per logged record, its time and the differences replay - log.
 struct Comparison {
     title: String,
     names: &'static [&'static str],
@@ -406,16 +368,12 @@ fn report(c: &Comparison, iv: &[(u64, u64)], settle: bool) -> String {
     out
 }
 
-/// `--notch`: the sample rate of the D-torque metric, Hz: the 803.86 Hz of t292-notch.py (the log's measured IMU1 step is 1244 us).
 const METRIC_FS_HZ: f32 = 803.86;
-/// `--notch`: the hover windows of t292-notch.py, s: name, from, to, and its what-if figures (D torque above 50 Hz, N.m,
-/// X and Y) from t292-notch.out: without the notch, h1 only (no fade, minimum 60 Hz), h1-h3 (no fade, minimum 60 Hz).
 const NOTCH_WINDOWS: [(&str, f64, f64, [[f64; 2]; 3]); 2] = [
     ("Pos hover", 753.0, 825.0, [[0.0155, 0.0215], [0.0061, 0.0099], [0.0044, 0.0072]]),
     ("Alt hover", 398.0, 412.5, [[0.0149, 0.0227], [0.0052, 0.0073], [0.0037, 0.0057]]),
 ];
 
-/// In-place radix-2 FFT of `re` + i `im` (length a power of 2).
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let mut j = 0;
@@ -449,9 +407,6 @@ fn fft(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-/// The rms of `x` above `lo_hz`, as t292-notch.py `hf`: `scipy.signal.welch(x - mean(x), fs, nperseg=2048)` (Hann, 50 %
-/// overlap, constant detrend per segment, one-sided density, the DC and Nyquist bins not doubled), then
-/// sqrt(sum of the density over the bins at or above `lo_hz` x the bin width).
 fn hf_rms(x: &[f32], fs: f64, lo_hz: f64) -> Result<f64, String> {
     const N: usize = 2048;
     const HOP: usize = N / 2;
@@ -484,16 +439,12 @@ fn hf_rms(x: &[f32], fs: f64, lo_hz: f64) -> Result<f64, String> {
     Ok((sum * df).sqrt())
 }
 
-/// What one pass of the rate loop left for one NAV step.
 #[derive(Clone, Copy)]
 struct Pass {
     rate: [f32; 3],
     d: [f32; 3],
 }
 
-/// The log's ATC_* gain PARM records as (TimeUS, the 14 gains in force after it): each record changes its gain on top of the
-/// previous set (the defaults at the start). `None` when the log has no PARM record of any of the 14. A value outside
-/// `Gains::MIN`..`Gains::MAX` is an error.
 fn parm_gains(log: &Log) -> Result<Option<Vec<(u64, Gains)>>, String> {
     let Ok(t) = log.table("PARM") else { return Ok(None) };
     let (cn, cv) = (t.col("Name")?, t.col("Value")?);
@@ -502,7 +453,7 @@ fn parm_gains(log: &Log) -> Result<Option<Vec<(u64, Gains)>>, String> {
     for r in 0..t.rows() {
         let name = t.text(r, cn);
         let Some(i) = GAIN_NAMES.iter().position(|n| *n == name) else { continue };
-        let v = t.f32(r, cv);
+        let v = t.f32_any(r, cv);
         if !(Gains::MIN.values_any[i]..=Gains::MAX.values_any[i]).contains(&v) {
             return Err(format!("PARM {name} = {v} at {} us is outside {} to {}", t.time(r), Gains::MIN.values_any[i], Gains::MAX.values_any[i]));
         }
@@ -512,9 +463,6 @@ fn parm_gains(log: &Log) -> Result<Option<Vec<(u64, Gains)>>, String> {
     Ok(if ev.is_empty() { None } else { Some(ev) })
 }
 
-/// `--notch`: the log's NAV rates and ESC eRPM through the firmware's `CascadedPid` (the notch, the rate error and the D
-/// path), as `Flight::step` drives it: `reset` when the gate was disarmed at the start of the step, then `set_rotor_hz`,
-/// then `update`. Three controllers see the same steps: notch off, notch on, notch on with every eRPM withheld.
 fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
     let nav = log.table("NAV")?;
     let (cgx, cgy, cgz) = (nav.col("GX")?, nav.col("GY")?, nav.col("GZ")?);
@@ -527,15 +475,13 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
     }
     let mut tuning = Tuning::DEFAULT;
     tuning.notch_harmonics = args.notch_harmonics;
-    // The gains in force: the newest ATC_* PARM at or before each arming (the board latches them on disarmed steps);
-    // Tuning::DEFAULT when the log carries none (log 292 and older).
     let gain_events = parm_gains(log)?;
     println!("gains source: {}", match &gain_events {
         None => "Tuning::DEFAULT (the log has no ATC_* PARM records)".to_string(),
         Some(ev) => format!("the log's PARM records ({} ATC_* records; a gain the log lacks stays at its default)", ev.len()),
     });
     let mut next_ev = 0usize;
-    let poles = 14.0f32; // MOT_POLES default (step.rs NOTCH_POLES_DEFAULT)
+    let poles = 14.0f32;
     let sat = Saturation { roll: false, pitch: false, yaw: false, thrust_low: false, thrust_high: false };
     let mut off = CascadedPid::new(&tuning, args.notch_fs, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
     let mut on = CascadedPid::new(&tuning, args.notch_fs, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
@@ -544,7 +490,7 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
     let (mut p_off, mut p_on, mut p_ctl) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut f1_used = Vec::with_capacity(n);
     let mut input = Vec::with_capacity(n);
-    let mut j = 0usize; // newest ESC record with TimeUS <= the step's
+    let mut j = 0usize;
     let (mut armed_steps, mut armed_all4) = (0usize, 0usize);
     for k in 0..n {
         let t = nav.time(k);
@@ -557,7 +503,7 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
             }
             Some(esc.u32(j, ce[l]) as f32 * 2.0 / (poles * 60.0))
         });
-        let rates = [nav.f32(k, cgx), nav.f32(k, cgy), nav.f32(k, cgz)];
+        let rates = [nav.f32_any(k, cgx), nav.f32_any(k, cgy), nav.f32_any(k, cgz)];
         let n_state = NavState {
             t_us: t,
             attitude_quat: [1.0, 0.0, 0.0, 0.0],
@@ -600,8 +546,6 @@ fn notch_replay(log: &Log, args: &Args) -> Result<(), String> {
     }
     println!("notch replay: {n} NAV steps ({armed_steps} armed, of which {armed_all4} with all four eRPM usable), harmonics {}, controller fs {} Hz, Tuning::DEFAULT otherwise", tuning.notch_harmonics, args.notch_fs);
 
-    // Negative control: every eRPM withheld -> the rates the loop used are the input, bit for bit, and the D torque is the
-    // notch-off one.
     let (mut rate_diff, mut d_diff) = (0usize, 0usize);
     for k in 0..n {
         rate_diff += (0..3).filter(|&a| p_ctl[k].rate[a].to_bits() != input[k][a].to_bits()).count();
@@ -727,7 +671,7 @@ fn run() -> Result<(), String> {
     if let Some(s) = args.noaid {
         tuning.nav_noaid_sigma_m = s;
     }
-    if let Some(ms) = args.gps_delay_ms {
+    if let Some(ms) = args.gps_delay_millis {
         tuning.nav_gps_delay_us = (ms * 1000.0).round() as u64;
     }
     if let Some(hz) = args.gps_min_rate_hz {
@@ -743,7 +687,7 @@ fn run() -> Result<(), String> {
             let (mut n, mut nz) = (0usize, 0usize);
             for k in (0..t.rows()).filter(|&k| t.u8(k, ci) == 0) {
                 n += 1;
-                nz += usize::from((0..3).any(|c| t.f32(k, cg + c) != 0.0));
+                nz += usize::from((0..3).any(|c| t.f32_any(k, cg + c) != 0.0));
             }
             (nz > 0, format!("read from the log: NKF2 I=0 has a non-zero gyro bias in {nz} of {n} records (MahonyBaro logs gyro bias 0)"))
         }
@@ -787,8 +731,6 @@ fn run() -> Result<(), String> {
         prev_armed = s.armed;
     }
 
-    // The largest per-step change of the output's down-in-body vector beyond what the gyro accounts for:
-    // |d_k - d_(k-1)| - |omega_k| dt, at every step (not every 8th), for the rows named below.
     for r in rows.iter().filter(|r| ["eskf3out", "eskf3", "eskf2"].contains(&r.name)) {
         let down = |q: &[f32; 4]| [2.0 * (q[1] * q[3] - q[0] * q[2]), 2.0 * (q[2] * q[3] + q[0] * q[1]), 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2])];
         let (mut all, mut armed) = ((f32::MIN, 0u64), (f32::MIN, 0u64));
@@ -842,7 +784,6 @@ fn run() -> Result<(), String> {
         }
     }
 
-    // Validation.
     let find = |n: &str| rows.iter().find(|r| r.name == n);
     let by_time = |nav: &[NavState]| -> HashMap<u64, usize> { nav.iter().enumerate().map(|(k, n)| (n.t_us, k)).collect() };
     println!("\nValidation (replay - log; angles in degrees, per armed interval, whole and from 10 s after arming)\n");
@@ -852,7 +793,7 @@ fn run() -> Result<(), String> {
     let (cq, ci) = (nkf.col("Q1")?, nkf.col("I")?);
     let (cvn, cpn) = (nkf.col("VN")?, nkf.col("PN")?);
     let cnq = nav_t.col("Q1")?;
-    let quat = |t: &Table, r: usize, c: usize| [t.f32(r, c), t.f32(r, c + 1), t.f32(r, c + 2), t.f32(r, c + 3)];
+    let quat = |t: &Table, r: usize, c: usize| [t.f32_any(r, c), t.f32_any(r, c + 1), t.f32_any(r, c + 2), t.f32_any(r, c + 3)];
 
     for name in if steer { vec![] } else { vec!["Mahony", "MahonyBaro"] } {
         if let Some(r) = find(name) {
@@ -881,8 +822,8 @@ fn run() -> Result<(), String> {
                 let t = nkf.time(k);
                 let n = &r.nav[*idx.get(&t)?];
                 let d = [
-                    f64::from(n.position_m[2]) - f64::from(nkf.f32(k, cpn + 2)),
-                    f64::from(n.velocity_mps[2]) - f64::from(nkf.f32(k, cvn + 2)),
+                    f64::from(n.position_m[2]) - f64::from(nkf.f32_any(k, cpn + 2)),
+                    f64::from(n.velocity_mps[2]) - f64::from(nkf.f32_any(k, cvn + 2)),
                 ];
                 d.iter().all(|x| x.is_finite()).then(|| (t, d.to_vec()))
             })
@@ -914,10 +855,10 @@ fn run() -> Result<(), String> {
                 let n = &r.nav[j];
                 let mut d = att_diff(n.attitude_quat, quat(nkf, k, cq)).to_vec();
                 for c in 0..3 {
-                    d.push(f64::from(n.position_m[c]) - f64::from(nkf.f32(k, cpn + c)));
+                    d.push(f64::from(n.position_m[c]) - f64::from(nkf.f32_any(k, cpn + c)));
                 }
                 for c in 0..3 {
-                    d.push(f64::from(n.velocity_mps[c]) - f64::from(nkf.f32(k, cvn + c)));
+                    d.push(f64::from(n.velocity_mps[c]) - f64::from(nkf.f32_any(k, cvn + c)));
                 }
                 d.iter().all(|x| x.is_finite()).then_some((t, d))
             })
@@ -941,8 +882,6 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// The steering estimator is the replayed eskf2: its output against the logged NAV, NKF1 I=0 and NKF2 I=0, per armed
-/// interval and over the 60 s before each arming (disarmed).
 fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> Result<(), String> {
     if !steer {
         return Ok(());
@@ -956,7 +895,7 @@ fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> R
         .filter_map(|k| {
             let t = nav_t.time(k);
             let n = &r.nav[*idx.get(&t)?];
-            let q = [nav_t.f32(k, cnq), nav_t.f32(k, cnq + 1), nav_t.f32(k, cnq + 2), nav_t.f32(k, cnq + 3)];
+            let q = [nav_t.f32_any(k, cnq), nav_t.f32_any(k, cnq + 1), nav_t.f32_any(k, cnq + 2), nav_t.f32_any(k, cnq + 3)];
             Some((t, att_diff(n.attitude_quat, q).to_vec()))
         })
         .collect();
@@ -968,8 +907,8 @@ fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> R
             let t = nkf1.time(k);
             let n = &r.nav[*idx.get(&t)?];
             Some((t, vec![
-                f64::from(n.position_m[2]) - f64::from(nkf1.f32(k, cpn + 2)),
-                f64::from(n.velocity_mps[2]) - f64::from(nkf1.f32(k, cvn + 2)),
+                f64::from(n.position_m[2]) - f64::from(nkf1.f32_any(k, cpn + 2)),
+                f64::from(n.velocity_mps[2]) - f64::from(nkf1.f32_any(k, cvn + 2)),
             ]))
         })
         .collect();
@@ -981,7 +920,7 @@ fn steering_report(log: &Log, rows: &[Row], iv: &[(u64, u64)], steer: bool) -> R
             let t = nkf2.time(k);
             let b = r.bias.get(*idx.get(&t)?)?;
             Some((t, (0..6).map(|c| {
-                let d = f64::from(b[c]) - f64::from(nkf2.f32(k, cg + c));
+                let d = f64::from(b[c]) - f64::from(nkf2.f32_any(k, cg + c));
                 if c < 3 { d.to_degrees() } else { d }
             }).collect()))
         })
@@ -1006,7 +945,6 @@ fn down_of(q: [f32; 4]) -> [f64; 3] {
     [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)]
 }
 
-/// Roll and pitch (deg) of a body-frame down vector.
 fn roll_pitch(d: [f64; 3]) -> (f64, f64) {
     (d[1].atan2(d[2]).to_degrees(), (-d[0]).atan2(d[1].hypot(d[2])).to_degrees())
 }
@@ -1017,7 +955,6 @@ fn angle3(a: [f64; 3], b: [f64; 3]) -> f64 {
     c.acos().to_degrees()
 }
 
-/// Figures straight from the log: the arming edges, the record rates, the steering height against the pressure.
 fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
     let nav = log.table("NAV")?;
     let cq = nav.col("Q1")?;
@@ -1032,7 +969,7 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
         let mut na = ([0.0f64; 3], 0usize);
         for k in 0..nav.rows() {
             let t = nav.time(k);
-            let d = down_of([nav.f32(k, cq), nav.f32(k, cq + 1), nav.f32(k, cq + 2), nav.f32(k, cq + 3)]);
+            let d = down_of([nav.f32_any(k, cq), nav.f32_any(k, cq + 1), nav.f32_any(k, cq + 2), nav.f32_any(k, cq + 3)]);
             let tgt = if t + us / 2 >= a && t < a {
                 &mut nb
             } else if t >= a && t < a + us / 2 {
@@ -1050,7 +987,7 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
             let t = imu.time(k);
             if imu.u8(k, cii) == 0 && t + us >= a && t < a {
                 for c in 0..3 {
-                    f.0[c] -= f64::from(imu.f32(k, cax + c));
+                    f.0[c] -= f64::from(imu.f32_any(k, cax + c));
                 }
                 f.1 += 1;
             }
@@ -1070,7 +1007,6 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
             angle3(nb.0, na.0)
         );
     }
-    // A sim log has no NKF1 or NKI records (the board writes them): the figures that need them are skipped.
     let Some((nki, nkf1)) = nkf else {
         println!("\nno NKF records in this log: the NKI and NKF1 figures are skipped.");
         return Ok(());
@@ -1088,7 +1024,6 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
         }
         println!("  edge {:.2} s: {}", a as f64 * 1e-6, if m.is_empty() { "none".to_string() } else { m.iter().map(|((s, o), n)| format!("{s}:{o} = {n}")).collect::<Vec<_>>().join(", ") });
     }
-    // Rates while armed and while disarmed.
     let t_end = (0..nav.rows()).map(|k| nav.time(k)).max().unwrap_or(0);
     let t_start = (0..nav.rows()).map(|k| nav.time(k)).min().unwrap_or(0);
     let armed_s: f64 = iv.iter().map(|&(a, b)| (b - a) as f64 * 1e-6).sum();
@@ -1104,12 +1039,11 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
         }
         println!("  {name}: armed {:.2}/s ({a}), disarmed {:.2}/s ({d})", a as f64 / armed_s, d as f64 / dis_s);
     }
-    // Steering D extremes against the barometer.
     let baro = log.table("BARO")?;
     let cp = baro.col("Press")?;
     let (mut hi, mut lo) = ((f32::MIN, 0u64), (f32::MAX, 0u64));
     for k in (0..nkf1.rows()).filter(|&k| nkf1.u8(k, c1i) == 0) {
-        let d = nkf1.f32(k, cpn + 2);
+        let d = nkf1.f32_any(k, cpn + 2);
         if d.is_finite() {
             if d > hi.0 { hi = (d, nkf1.time(k)) }
             if d < lo.0 { lo = (d, nkf1.time(k)) }
@@ -1117,7 +1051,7 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
     }
     let press = |t: u64| {
         let k = (0..baro.rows()).min_by_key(|&k| baro.time(k).abs_diff(t)).unwrap_or(0);
-        baro.f32(k, cp)
+        baro.f32_any(k, cp)
     };
     let (ph, pl) = (press(hi.1), press(lo.1));
     let h = |p: f32, p0: f32| 44330.77 * (1.0 - (f64::from(p) / f64::from(p0)).powf(0.190263));
@@ -1126,7 +1060,7 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
     let mut pmin = (f32::MAX, 0u64);
     let mut pmax = (f32::MIN, 0u64);
     for k in 0..baro.rows() {
-        let p = baro.f32(k, cp);
+        let p = baro.f32_any(k, cp);
         if p < pmin.0 { pmin = (p, baro.time(k)) }
         if p > pmax.0 { pmax = (p, baro.time(k)) }
     }
