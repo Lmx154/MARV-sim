@@ -79,7 +79,7 @@ out of range or not a number stops the run; the summary lists the gains that dif
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
-flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|eskf1|eskf2|eskf3|ekf1|ekf2|ukf2 (the flight step's estimator, eskf3 = SteerMix, ekf1, ekf2 and ukf2 = the controls lab's EKF1, EKF2 and UKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
+flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|mahony-baro|eskf1|eskf2|eskf3|ekf1|ekf2|ukf2 (the flight step's estimator, mahony-baro = MahonyBaro, eskf3 = SteerMix, ekf1, ekf2 and ukf2 = the controls lab's EKF1, EKF2 and UKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
 and --noaid-sigma <m> (replaces
 Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr|lqi|so3|ladrc|indi (the flight step's controller,
 default pid = CascadedPid; the others = the controls lab's law of that name inside its CtlContract around a live CascadedPid; one
@@ -177,6 +177,7 @@ struct Args {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EstKind {
     Mahony,
+    MahonyBaro,
     Eskf1,
     Eskf2,
     Eskf3,
@@ -308,13 +309,14 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--estimator" => {
                 estimator = Some(match value.as_str() {
                     "mahony" => EstKind::Mahony,
+                    "mahony-baro" => EstKind::MahonyBaro,
                     "eskf1" => EstKind::Eskf1,
                     "eskf2" => EstKind::Eskf2,
                     "eskf3" => EstKind::Eskf3,
                     "ekf1" => EstKind::Ekf1,
                     "ekf2" => EstKind::Ekf2,
                     "ukf2" => EstKind::Ukf2,
-                    _ => return Err(format!("--estimator: {value} is not mahony, eskf1, eskf2, eskf3, ekf1, ekf2 or ukf2")),
+                    _ => return Err(format!("--estimator: {value} is not mahony, mahony-baro, eskf1, eskf2, eskf3, ekf1, ekf2 or ukf2")),
                 })
             }
             "--controller" => {
@@ -1104,6 +1106,7 @@ impl Steer {
         let (bias, reinits) = info.unwrap_or((0.0, 0));
         let est = match cfg.est {
             EstKind::Mahony => "mahony",
+            EstKind::MahonyBaro => "mahony-baro",
             EstKind::Eskf1 => "eskf1",
             EstKind::Eskf2 => "eskf2",
             EstKind::Eskf3 => "eskf3",
@@ -2307,6 +2310,11 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
+        Some(SteerCfg { est: EstKind::MahonyBaro }) => {
+            let flight = Flight::new(MahonyBaro::new(&tuning), SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
+        }
         Some(SteerCfg { est: EstKind::Eskf3 }) => {
             let mut t = tuning;
             let f = env.magnetic_field_ned.v.ok_or("magnetic_field.ned is \"ask\"")?;
@@ -2480,7 +2488,7 @@ vh_ms {:.4} vz_ms {:.4}",
     }
     let steer = steer_cfg.zip(steer).map(|(cfg, st)| {
         let info = match cfg.est {
-            EstKind::Mahony => None,
+            EstKind::Mahony | EstKind::MahonyBaro => None,
             EstKind::Eskf3 => {
                 let i = info3.borrow();
                 Some((i.bias_max, i.stats.reinits))
