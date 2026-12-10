@@ -6,9 +6,11 @@ use fw_core::esc::{LINES, line_of_element};
 use fw_flight::esc::hold;
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{Allocator, Controller, Estimator, Sensors, Setpoint};
-use fw_flight::gnc::NavState;
+use fw_flight::gnc::{NavState, RateLog, Refused, Saturation, ThrustTorque};
 use fw_flight::mahony::Mahony;
-use fw_flight::lab::{Contract, Ekf1};
+use fw_flight::lab::{Contract, Ekf1, Ekf2};
+use fw_flight::lab::ctl::CtlContract;
+use fw_flight::lab::lqr::Lqr;
 use fw_flight::eskf::{Aiding, Eskf, EskfStats, RING, code};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::mahony_baro::MahonyBaro;
@@ -39,6 +41,7 @@ const MOTOR_POLES: i32 = 14;
 static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CONTROLLER_LQR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PILOT_SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static GATED_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRUTH_YAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -70,9 +73,11 @@ out of range or not a number stops the run; the summary lists the gains that dif
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
-flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|eskf1|eskf2|eskf3|ekf1 (the flight step's estimator, eskf3 = SteerMix, ekf1 = the controls lab's EKF1 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
+flight code is stepped that long with the plant pinned at the initial state, disarmed, before scenario time 0), and --estimator mahony|eskf1|eskf2|eskf3|ekf1|ekf2 (the flight step's estimator, eskf3 = SteerMix, ekf1 and ekf2 = the controls lab's EKF1 and EKF2 inside its contract; one `steer` line reports it; --window <from_s>,<to_s>, repeatable, adds a `window` line per interval) with
 and --noaid-sigma <m> (replaces
-Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma).
+Tuning::nav_noaid_sigma_m, the armed no-aid position hold's sigma), and --controller pid|lqr (the flight step's controller, default
+pid = CascadedPid; lqr = the controls lab's LQR inside its CtlContract around a live CascadedPid; one `ctl` line reports its
+fallbacks to the PID torque).
 Every run gives the radio HEARTBEAT time fresh at every flight step (the step's own time) unless --no-heartbeat (a scenario's
 station_hb window replaces it) and prints one `hands_off` line; --x-inf: the H12 control, the track distance forgotten after
 every step (Flight::sim_clear_track_error) so the 5 m rule cannot trip.
@@ -170,6 +175,7 @@ enum EstKind {
     Eskf2,
     Eskf3,
     Ekf1,
+    Ekf2,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,8 +282,17 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     "eskf2" => EstKind::Eskf2,
                     "eskf3" => EstKind::Eskf3,
                     "ekf1" => EstKind::Ekf1,
-                    _ => return Err(format!("--estimator: {value} is not mahony, eskf1, eskf2, eskf3 or ekf1")),
+                    "ekf2" => EstKind::Ekf2,
+                    _ => return Err(format!("--estimator: {value} is not mahony, eskf1, eskf2, eskf3, ekf1 or ekf2")),
                 })
+            }
+            "--controller" => {
+                let lqr = match value.as_str() {
+                    "pid" => false,
+                    "lqr" => true,
+                    _ => return Err(format!("--controller: {value} is not pid or lqr")),
+                };
+                CONTROLLER_LQR.store(lqr, std::sync::atomic::Ordering::Relaxed);
             }
             "--logs" => {
                 logs = Some(match value.as_str() {
@@ -710,6 +725,96 @@ impl Estimator for LabSteering {
     }
 }
 
+struct Lab2Steering {
+    est: Contract<Ekf2>,
+    info: Rc<StdCell<(f32, u32)>>,
+}
+
+impl Estimator for Lab2Steering {
+    fn update(&mut self, sensors: &Sensors) -> NavState {
+        let nav = self.est.update(sensors);
+        let ekf = self.est.inner();
+        let (m, _) = self.info.get();
+        let big = ekf.gyro_bias_rads().iter().fold(m, |a, b| a.max(b.abs()));
+        self.info.set((big, ekf.stats().recovered));
+        nav
+    }
+    fn set_armed(&mut self, armed: bool) {
+        self.est.set_armed(armed);
+    }
+}
+
+enum SimCtl {
+    Pid(Box<CascadedPid>),
+    Lqr(Box<CtlContract<Lqr>>, Rc<StdCell<u32>>),
+}
+
+impl SimCtl {
+    fn new(tuning: &Tuning, fallbacks: &Rc<StdCell<u32>>) -> Self {
+        let ref_n = fw_flight::hover_ref::Settings::DEFAULT.ref_n;
+        if flag(&CONTROLLER_LQR) {
+            SimCtl::Lqr(Box::new(CtlContract::new(tuning, IMU_RATE_HZ, ref_n, Lqr::new())), fallbacks.clone())
+        } else {
+            SimCtl::Pid(Box::new(CascadedPid::new(tuning, IMU_RATE_HZ, ref_n)))
+        }
+    }
+}
+
+impl Controller for SimCtl {
+    fn update(&mut self, nav: &NavState, sp: &Setpoint, limited: &Saturation) -> Result<ThrustTorque, Refused> {
+        match self {
+            SimCtl::Pid(c) => c.update(nav, sp, limited),
+            SimCtl::Lqr(c, n) => {
+                let out = c.update(nav, sp, limited);
+                n.set(c.fallbacks());
+                out
+            }
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            SimCtl::Pid(c) => c.reset(),
+            SimCtl::Lqr(c, _) => c.reset(),
+        }
+    }
+    fn set_speed_limit_xy(&mut self, speed_mps: f32) {
+        match self {
+            SimCtl::Pid(c) => c.set_speed_limit_xy(speed_mps),
+            SimCtl::Lqr(c, _) => c.set_speed_limit_xy(speed_mps),
+        }
+    }
+    fn set_gains(&mut self, gains: &Gains) {
+        match self {
+            SimCtl::Pid(c) => c.set_gains(gains),
+            SimCtl::Lqr(c, _) => c.set_gains(gains),
+        }
+    }
+    fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
+        match self {
+            SimCtl::Pid(c) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+            SimCtl::Lqr(c, _) => c.set_thrust_ref(weight_ref_n, pilot_thrust_max_g),
+        }
+    }
+    fn attitude_setpoint_quat(&self) -> [f32; 4] {
+        match self {
+            SimCtl::Pid(c) => c.attitude_setpoint_quat(),
+            SimCtl::Lqr(c, _) => c.attitude_setpoint_quat(),
+        }
+    }
+    fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES], on: bool) {
+        match self {
+            SimCtl::Pid(c) => c.set_rotor_hz(f1_hz, on),
+            SimCtl::Lqr(c, _) => c.set_rotor_hz(f1_hz, on),
+        }
+    }
+    fn rate_log(&self) -> RateLog {
+        match self {
+            SimCtl::Pid(c) => c.rate_log(),
+            SimCtl::Lqr(c, _) => c.rate_log(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Info3 {
     off_us: u64,
@@ -891,6 +996,7 @@ impl Steer {
             EstKind::Eskf2 => "eskf2",
             EstKind::Eskf3 => "eskf3",
             EstKind::Ekf1 => "ekf1",
+            EstKind::Ekf2 => "ekf2",
         };
         let w: Vec<f64> = match (self.t_arm, t_lo) {
             (Some(a), Some(l)) => self.hist.iter().filter(|(t, _)| *t >= a && *t <= l + 3_000_000).map(|h| h.1).collect(),
@@ -2073,6 +2179,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     };
     let mut steer = steer_cfg.map(|_| Steer::default());
     let info = Rc::new(StdCell::new((0.0f32, 0u32)));
+    let ctl_fallbacks = Rc::new(StdCell::new(0u32));
     let info3 = Rc::new(RefCell::new(Info3 { off_us: preroll.unwrap_or(0) * TICK_US, ..Info3::default() }));
     if let (Some(st), Some(SteerCfg { est: EstKind::Eskf3 })) = (steer.as_mut(), steer_cfg) {
         st.ext = Some(Ext { info: info3.clone(), sim_origin: Origin::from_env(env)?, hdg: (0, 0.0, 0.0), ne: (0, 0.0, 0.0),
@@ -2083,7 +2190,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     }
     let (ran, flight_steps, mut trace, ho) = match steer_cfg {
         None | Some(SteerCfg { est: EstKind::Mahony, .. }) => {
-            let flight = Flight::new(Mahony::new(&tuning), CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = Flight::new(Mahony::new(&tuning), SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
@@ -2098,13 +2205,19 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
             let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
             let est = Mix3 { mix, info: info3.clone(), inject, hold, last_yaw: None };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Ekf1 }) => {
             let est = LabSteering { est: Contract::new(Ekf1::new(&tuning)), info: info.clone() };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
+        }
+        Some(SteerCfg { est: EstKind::Ekf2 }) => {
+            let est = Lab2Steering { est: Contract::new(Ekf2::new(&tuning)), info: info.clone() };
+            let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
@@ -2115,7 +2228,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let aiding = if cfg.est == EstKind::Eskf1 { Aiding::Imu } else { Aiding::ImuBaro };
             let eskf = Eskf::with_aiding(&t, aiding).map_err(|e| format!("Eskf: {e:?}"))?;
             let est = Steering { eskf, info: info.clone() };
-            let flight = Flight::new(est, CascadedPid::new(&tuning, IMU_RATE_HZ, fw_flight::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
+            let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
             let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
@@ -2143,6 +2256,9 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             && ground.roll_pitch_deg.is_none_or(|rp| rp == [0.0, 0.0]);
     }
     let (checks, mut notes) = judge(&scenario.verdict, &trace);
+    if flag(&CONTROLLER_LQR) {
+        notes.push(format!("ctl lqr fallbacks {}", ctl_fallbacks.get()));
+    }
     for &Adoption { t_us, old_n, new_n } in &trace.adoptions {
         notes.push(format!("HOVREF t_s {:.3} {:.3} -> {:.3} N adopted", t_us as f64 * 1e-6, old_n, new_n));
     }
