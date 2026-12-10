@@ -368,17 +368,15 @@ pub fn build_stream(log: &Log, opts: &StreamOpts) -> Result<Stream, String> {
                 gv.insert(v.time(k), k);
             }
         }
-        let mut seq = 0u32;
-        for k in 0..t.rows() {
-            seq += 1;
+        for (k, seq) in (0..t.rows()).zip(1u32..) {
             let status = t.u8(k, cst);
             let pos = status >= 2;
             let hd = t.i16(k, chd);
-            let hdop = (hd != i16::MAX && hd >= 0).then(|| hd as u16);
+            let hdop = (hd != i16::MAX && hd >= 0).then_some(hd as u16);
             let (mut vdop_x100, mut lat_std, mut lon_std, mut alt_std) = (None, None, None, None);
             if let (Some(a), Some(&r)) = (gpa, ga.get(&t.time(k))) {
                 let vd = a.i16(r, a.col("VDop")?);
-                vdop_x100 = (vd != i16::MAX && vd >= 0).then(|| vd as u16);
+                vdop_x100 = (vd != i16::MAX && vd >= 0).then_some(vd as u16);
                 let (hacc, vacc) = (a.f32(r, a.col("HAcc")?), a.f32(r, a.col("VAcc")?));
                 // GPA keeps only sqrt(lat^2 + lon^2): split equally (lat and lon deviations are not recoverable).
                 if hacc.is_finite() {

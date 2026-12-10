@@ -1,0 +1,3 @@
+watched = ["tools/safety.toml", "tools/units.toml", "tools/review.toml", "rust-toolchain.toml", "marv-sim/tests/data/curve_bins.csv", "marv-sim/tests/data/log314_top.csv", "marv-sim/tests/data/log344_bat.csv", "marv-sim/tests/data/log355_bat.csv"]
+root_package = "workspace"
+package_parent = ""

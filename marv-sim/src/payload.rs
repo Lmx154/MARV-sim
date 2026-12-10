@@ -155,11 +155,12 @@ impl Payload {
             &mut r.rear_left.v,
             &mut card.imu1.position.v,
             &mut card.imu2.position.v,
-        ] {
-            if let Some(p) = position {
-                for k in 0..3 {
-                    p[k] -= c.com_m[k];
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (pk, ck) in position.iter_mut().zip(c.com_m) {
+                *pk -= ck;
             }
         }
         Ok(())
@@ -204,8 +205,8 @@ mod tests {
         let c = p.compose(m, &j);
         assert!((c.mass - (m + mi)).abs() < 1e-9);
         let n = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        for k in 0..3 {
-            assert!((c.com_m[k] - mi * d[k] / (m + mi)).abs() < 1e-9, "com {:?}", c.com_m);
+        for (com, dk) in c.com_m.iter().zip(d) {
+            assert!((com - mi * dk / (m + mi)).abs() < 1e-9, "com {:?}", c.com_m);
         }
         // Base at c from the new centre and the item at d - c: m c^2 + m_i (d - c)^2 = m m_i / (m + m_i) d^2 along d.
         for r in 0..3 {

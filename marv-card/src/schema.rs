@@ -965,21 +965,21 @@ impl Env {
     fn from_root(root: &Table) -> Result<Env, Vec<String>> {
         let mut errs = Vec::new();
         let mut open = Vec::new();
-        walk(&root, &ENV_EXEMPT, &mut errs, &mut open);
+        walk(root, &ENV_EXEMPT, &mut errs, &mut open);
 
-        let name = str_at(&root, "env", "name", &mut errs);
-        let schema = int(&root, "env", "schema", &mut errs);
-        let home_override = str_at(&root, "env", "home_override", &mut errs);
-        let gravity = rec(&root, "gravity", "g", &mut errs);
-        let sea_level_pressure = rec(&root, "atmosphere", "sea_level_pressure", &mut errs);
-        let sea_level_temperature = rec(&root, "atmosphere", "sea_level_temperature", &mut errs);
-        let lapse_rate = rec(&root, "atmosphere", "lapse_rate", &mut errs);
-        let origin_latitude = rec(&root, "origin", "latitude", &mut errs);
-        let origin_longitude = rec(&root, "origin", "longitude", &mut errs);
-        let origin_altitude = rec(&root, "origin", "altitude", &mut errs);
-        let magnetic_field_ned = rec(&root, "magnetic_field", "ned", &mut errs);
-        let wind_mean_ned = rec(&root, "wind", "mean_ned", &mut errs);
-        let wind_gust_sd = rec(&root, "wind", "gust_sd", &mut errs);
+        let name = str_at(root, "env", "name", &mut errs);
+        let schema = int(root, "env", "schema", &mut errs);
+        let home_override = str_at(root, "env", "home_override", &mut errs);
+        let gravity = rec(root, "gravity", "g", &mut errs);
+        let sea_level_pressure = rec(root, "atmosphere", "sea_level_pressure", &mut errs);
+        let sea_level_temperature = rec(root, "atmosphere", "sea_level_temperature", &mut errs);
+        let lapse_rate = rec(root, "atmosphere", "lapse_rate", &mut errs);
+        let origin_latitude = rec(root, "origin", "latitude", &mut errs);
+        let origin_longitude = rec(root, "origin", "longitude", &mut errs);
+        let origin_altitude = rec(root, "origin", "altitude", &mut errs);
+        let magnetic_field_ned = rec(root, "magnetic_field", "ned", &mut errs);
+        let wind_mean_ned = rec(root, "wind", "mean_ned", &mut errs);
+        let wind_gust_sd = rec(root, "wind", "gust_sd", &mut errs);
 
         let errs = dedupe(errs);
         if !errs.is_empty() {

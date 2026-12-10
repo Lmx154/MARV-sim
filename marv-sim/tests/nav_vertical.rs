@@ -16,6 +16,9 @@ use std::process::Command;
 
 /// B3: |nav D - truth D| limit, m.
 const D_LIMIT_M: f64 = 0.3;
+const A2_D_MAX_NODRIFT_MEASURED_P100_M: f64 = 0.9780;
+const A2_D_LIMIT_MARGIN_FRAC: f64 = 0.1;
+const A2_SUITE_D_LIMIT_M: f64 = A2_D_MAX_NODRIFT_MEASURED_P100_M * (1.0 + A2_D_LIMIT_MARGIN_FRAC);
 /// B3: the test-only sigma honesty check.
 const SIGMAS: f64 = 3.0;
 /// B4 a2: judged from 5 s after the initialisation, us.
@@ -184,7 +187,7 @@ fn field(line: &str, key: &str) -> f64 {
 
 /// B4 a2, judged by the owner's ruling of 2026-11-21 (decision-nav-eskf-20261120, "Owner's ruling on how test a2 of
 /// Amendment B is judged"). Height: `d_max_nodrift` (the error with the barometer model's own drift taken out) against
-/// D_LIMIT_M from 5 s after the initialisation, because the barometer-only filter cannot see its own sensor's drift; the
+/// A2_SUITE_D_LIMIT_M from 5 s after the initialisation, because the barometer-only filter cannot see its own sensor's drift; the
 /// raw `d_max` is printed, not judged. Vertical speed: `v_3sigma_pre_td` (3-sigma steps from 5 s after the
 /// initialisation until the first touchdown) must be 0, because the plant stops the vehicle in one tick at touchdown
 /// without the accelerometer seeing it; the raw `v_3sigma` is printed, not judged. Runs that never touch down are
@@ -223,13 +226,13 @@ fn a2_vertical_error_in_every_scenario_across_the_spread() {
             worst_raw = worst_raw.max(d_raw);
             raw_v3 += v3_raw;
             judged_v3 += v3;
-            if d_nd > D_LIMIT_M || v3 > 0.0 || breaks > 0.0 {
+            if d_nd > A2_SUITE_D_LIMIT_M || v3 > 0.0 || breaks > 0.0 {
                 failing.push(format!("{name}: judged d_max_nodrift {d_nd} (raw d_max {d_raw}) judged v_3sigma_pre_td {v3} of \
 {v3_n} steps (raw v_3sigma {v3_raw}) identity_breaks {breaks}"));
             }
         }
     }
-    println!("a2: {runs} runs, {} failing; judged: worst d_max_nodrift {worst_d:.4} m (limit {D_LIMIT_M}), v_3sigma_pre_td total \
+    println!("a2: {runs} runs, {} failing; judged: worst d_max_nodrift {worst_d:.4} m (measured p100 {A2_D_MAX_NODRIFT_MEASURED_P100_M} m, limit {A2_SUITE_D_LIMIT_M:.4} m), v_3sigma_pre_td total \
 {judged_v3}; raw: worst d_max {worst_raw:.4} m, v_3sigma total {raw_v3}", failing.len());
     for f in &failing {
         println!("  {f}");

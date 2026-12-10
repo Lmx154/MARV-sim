@@ -7,3 +7,7 @@
 # Campaign results stay local
 scenarios/**/summary.txt
 scenarios/**/results*.txt
+
+*.md
+!/README.md
+!/CLAUDE.md

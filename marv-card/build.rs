@@ -1,7 +1,7 @@
 //! Turns marv.toml into `const` data for firmware code (`$OUT_DIR/card_consts.rs`).
 //! It loads the card with the same `src/schema.rs` the std loader uses, so the same checks run.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "build.rs includes the std loader's src/schema.rs and uses only the card half of it")]
 #[path = "src/schema.rs"]
 mod schema;
 

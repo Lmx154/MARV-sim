@@ -6,6 +6,16 @@ rust-version = "1.99"
 publish = false
 license = "MIT"
 
+[lints]
+workspace = true
+
+[features]
+lint-negative = []
+
+[[example]]
+name = "lint_negative"
+required-features = ["lint-negative"]
+
 [dependencies]
 marv-card = { path = "../marv-card", features = ["std"] }
 # The firmware by path: an edit to the flight code runs in the sim at once (build.rs records which commit).

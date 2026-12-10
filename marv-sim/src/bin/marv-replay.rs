@@ -767,8 +767,10 @@ fn run() -> Result<(), String> {
             r.est.set_armed(if r.armed_at == ArmedAt::Before { prev_armed } else { s.armed });
             let mut held = None;
             if args.holdout_vd_odd && r.name == "eskf2vd" && s.sensors.gnss.is_some_and(|g| g.seq % 2 == 1) {
-                let mut h = s.sensors.clone();
-                h.gnss.as_mut().map(|g| g.reading.vel_ned_mm_s = None);
+                let mut h = s.sensors;
+                if let Some(g) = h.gnss.as_mut() {
+                    g.reading.vel_ned_mm_s = None;
+                }
                 held = Some(h);
             }
             r.nav.push(r.est.update(held.as_ref().unwrap_or(&s.sensors)));
@@ -1038,8 +1040,8 @@ fn log_figures(log: &Log, iv: &[(u64, u64)]) -> Result<(), String> {
             } else {
                 continue;
             };
-            for c in 0..3 {
-                tgt.0[c] += d[c];
+            for (sum, dc) in tgt.0.iter_mut().zip(d) {
+                *sum += dc;
             }
             tgt.1 += 1;
         }

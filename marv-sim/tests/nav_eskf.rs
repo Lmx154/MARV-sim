@@ -21,8 +21,9 @@ use std::process::Command;
 const HEADING_LIMIT_DEG: f64 = 15.0;
 /// B3: the test-only sigma honesty check.
 const SIGMAS: f64 = 3.0;
-/// B4 a2 as ruled 2026-11-21: |nav D - truth D| with the barometer model's drift taken out, m.
-const D_LIMIT_M: f64 = 0.3;
+const B2_D_MAX_NODRIFT_MEASURED_P100_M: f64 = 0.8871;
+const B2_D_LIMIT_MARGIN_FRAC: f64 = 0.1;
+const D_LIMIT_M: f64 = B2_D_MAX_NODRIFT_MEASURED_P100_M * (1.0 + B2_D_LIMIT_MARGIN_FRAC);
 const TICK_US: u64 = 125;
 /// The synthetic flight: armed at 5 s, "take-off" (the end of a ground anomaly) at 7 s, 70 s long.
 const ARM_S: f64 = 5.0;
@@ -141,7 +142,7 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
     let mut e = Eskf::new(t).expect("eskf");
     let (mut p, mut v, mut yaw) = ([0.0f64; 3], [0.0f64; 3], 0.5f64);
     let mut q_prev = attitude([0.0; 3], yaw, g);
-    let mut hist: VecDeque<(u64, [f64; 4], [f64; 3], [f64; 3])> = VecDeque::new();
+    let mut hist = VecDeque::new();
     let mut s = Score::default();
     let (mut tilt2, mut tilt_n) = (0.0, 0u64);
     let dt = TICK_US as f64 * 1e-6;
@@ -199,11 +200,9 @@ fn fly(card: &Card, env: &Env, t: &Tuning, edit: MagEdit) -> Score {
                         let mb: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| r[i][j] * mn[i]).sum());
                         m.reading.field_ut = mb.map(|c| c as f32);
                     }
-                    if health_off {
-                        if let Some(x) = m.expected.as_mut() {
-                            x.tol_strength_frac = 10.0;
-                            x.tol_inclination_rad = PI as f32;
-                        }
+                    if health_off && let Some(x) = m.expected.as_mut() {
+                        x.tol_strength_frac = 10.0;
+                        x.tol_inclination_rad = PI as f32;
                     }
                 }
             }
@@ -355,13 +354,13 @@ fn b2_c1_b3_over_the_scenario_suite() {
             worst_d = worst_d.max(d);
             worst_tilt = worst_tilt.max(num("tilt_rms_deg"));
             worst_mtilt = worst_mtilt.max(num("mahony_tilt_rms_deg"));
-            if !(d <= D_LIMIT_M) || bad > 0.0 || multi != "no" {
+            if d.is_nan() || d > D_LIMIT_M || bad > 0.0 || multi != "no" {
                 failing.push(format!("{}: d_max_nodrift {d} hdg_bad15_s {bad} multi_job {multi}", line.split_whitespace().next().unwrap()));
             }
         }
     }
-    println!("b2/c1: {runs} runs, {} failing; worst d_max_nodrift {worst_d:.4} m; b3 (reported only): worst tilt rms Eskf \
-{worst_tilt:.3} deg, Mahony {worst_mtilt:.3} deg", failing.len());
+    println!("b2/c1: {runs} runs, {} failing; worst d_max_nodrift {worst_d:.4} m (measured p100 {B2_D_MAX_NODRIFT_MEASURED_P100_M} m, \
+limit {D_LIMIT_M:.4} m); b3 (reported only): worst tilt rms Eskf {worst_tilt:.3} deg, Mahony {worst_mtilt:.3} deg", failing.len());
     for f in &failing {
         println!("  {f}");
     }

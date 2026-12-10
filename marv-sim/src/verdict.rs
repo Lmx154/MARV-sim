@@ -1208,8 +1208,8 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
         // tenth of the move.
         let mut worst_truth = 0.0f64;
         for (seg, p0, p1) in [("step", a0, a1), ("reversal", b0, b1), ("return", c0, c1)] {
-            let sp_end = between(trace, p0, p1).last().map_or(f64::NAN, |s| sp(s));
-            let sp_start = trace.steps.iter().take_while(|s| s.t_us < p0).last().map_or(f64::NAN, |s| sp(s));
+            let sp_end = between(trace, p0, p1).last().map_or(f64::NAN, sp);
+            let sp_start = trace.steps.iter().take_while(|s| s.t_us < p0).last().map_or(f64::NAN, sp);
             let move_deg = sp_end - sp_start;
             let dir = if move_deg.abs() > SETPOINT_TOLERANCE { move_deg.signum() } else { f64::NAN };
             let t_on = between(trace, p0, p1).find(|s| (sp(s) - sp_end).abs() <= SETPOINT_TOLERANCE).map_or(p1, |s| s.t_us);
@@ -1220,8 +1220,8 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
                 let f = final_of(a);
                 largest(between(trace, t_on, p1).map(|s| ((a(s, k) - f) * dir).max(0.0))) / move_deg.abs() * 100.0
             };
-            let (nav_q, truth_q): (fn(&Sample, usize) -> f64, fn(&Sample, usize) -> f64) =
-                (|s, k| euler_deg(s.nav_q)[k], |s, k| euler_deg(s.truth_q)[k]);
+            let nav_q: fn(&Sample, usize) -> f64 = |s, k| euler_deg(s.nav_q)[k];
+            let truth_q: fn(&Sample, usize) -> f64 = |s, k| euler_deg(s.truth_q)[k];
             let (nav_os, truth_os) = (past(nav_q), past(truth_q));
             let truth_offset = final_of(truth_q) - sp_end;
             worst_truth = worst_truth.max(truth_os);
