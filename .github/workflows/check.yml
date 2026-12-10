@@ -1,0 +1,40 @@
+name: check
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: MARV-sim
+      - uses: actions/checkout@v4
+        with:
+          repository: Lmx154/MARV-FC
+          ref: dev
+          path: MARV-V2-firmware
+      - name: toolchain
+        working-directory: MARV-sim
+        run: |
+          rustup toolchain install
+          rustc -V
+          python3 --version
+          echo "firmware: $(git -C ../MARV-V2-firmware rev-parse --short HEAD)"
+      - name: tools/check.sh --negative
+        working-directory: MARV-sim
+        run: |
+          set -o pipefail
+          if ! tools/check.sh --negative 2>&1 | tee check.log; then
+            tail=$(grep -vE '^test .* \.\.\. ok$|^\s+(Compiling|Downloaded|Downloading|Checking) ' check.log | tail -n 60)
+            tail="${tail//'%'/'%25'}"
+            tail="${tail//$'\n'/'%0A'}"
+            echo "::error title=tools/check.sh::$tail"
+            exit 1
+          fi

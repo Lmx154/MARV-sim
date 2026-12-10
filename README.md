@@ -40,6 +40,7 @@ cargo run -q --release -p marv-sim --bin marv-hil -- --script hil/hop.txt --no-g
 tools/check.sh fast
 tools/check.sh --negative
 tools/check.sh --help
+git config core.hooksPath tools/hooks
 ```
 
 ## MARV project
