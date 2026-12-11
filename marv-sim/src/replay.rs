@@ -458,7 +458,7 @@ mod tests {
 
     fn imu_block(t: u64, armed: bool, gx: f32) -> Vec<Vec<u8>> {
         vec![
-            rec(|b| dflog::encode_imu(b, t, 0, [gx, 0.0, 0.0], [0.0, 0.0, -9.8], 30.0)),
+            rec(|b| dflog::encode_imu(b, t, 0, [gx, 0.0, 0.0], [0.0, 0.0, -9.8], 30.0, 0, 0)),
             rec(|b| dflog::encode_mot(b, t, armed, 1, [0; 4], [0; 4])),
         ]
     }
@@ -506,7 +506,7 @@ mod tests {
             if k % 8 == 4 {
                 r.extend(imu_block(t, false, 0.2));
             } else {
-                r.push(rec(|b| dflog::encode_imu(b, t, 0, [0.2, 0.0, 0.0], [0.0, 0.0, -9.8], 30.0)));
+                r.push(rec(|b| dflog::encode_imu(b, t, 0, [0.2, 0.0, 0.0], [0.0, 0.0, -9.8], 30.0, 0, 0)));
             }
         }
         let l = Log::parse(&log(&r)).unwrap();
