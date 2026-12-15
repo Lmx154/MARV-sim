@@ -6,7 +6,7 @@ set -u
 usage() {
     cat <<'USAGE'
 Usage: hil/flight.sh [--dry-run] [--features F] [--script FILE] [--firmware DIR] [--cli FILE] [--hil FILE] [--defmt-s S]
-                     [--param "NAME VALUE"]... <out-dir> <name>
+                     [--param "NAME VALUE"]... [--point KF,INERTIA,LAG] <out-dir> <name>
   <out-dir>/<name>/ gets run.txt (run.sh's output) setup.txt defmt.txt (a copy of run.sh's log under the firmware's logs/) hil.txt and log.BIN (the board's flight log); <out-dir> must be outside this repository.
   --features   cargo features of the firmware build (default hil; hil,ctl-lqr or hil,est-eskf1 pick a controller or estimator)
   --script     marv-hil script (default hil/flight.txt; hil/est.txt is the step-timing hover)
@@ -15,6 +15,7 @@ Usage: hil/flight.sh [--dry-run] [--features F] [--script FILE] [--firmware DIR]
   --hil        marv-hil (default target/release/marv-hil, build it with cargo build --release -p marv-sim --bin marv-hil)
   --defmt-s    seconds run.sh keeps the board running after its build (default 112 plus 60 s, the length of hil/flight.txt plus the boot)
   --param      a parameter set with marv-cli after HOV_LEARN 0, before the script (RAM only: a HIL image writes no flash); repeatable
+  --point      the plant of marv-hil's --point <kf_scale>,<inertia_scale>,<lag_s or -> (default: the card's plant)
   --dry-run    print the steps and check the arguments; touch nothing and open no port
 Ports: IF0 and IF2 in the environment override the by-id paths of the board's two USB serial ports.
 The probe is used only through run.sh (its lock included). The board keeps the HIL image afterwards (message at the end).
@@ -22,7 +23,7 @@ USAGE
 }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 features=hil; script="$root/hil/flight.txt"; fw="$root/../MARV-V2-firmware"; cli="$root/../MARV-GCS/target/release/marv-cli"
-hil="$root/target/release/marv-hil"; defmt_s=112; dry=0; params=()
+hil="$root/target/release/marv-hil"; defmt_s=112; dry=0; params=(); point=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) dry=1 ;;
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
         --hil) hil="${2:?--hil needs a value}"; shift ;;
         --defmt-s) defmt_s="${2:?--defmt-s needs a value}"; shift ;;
         --param) params+=("${2:?--param needs a value}"); shift ;;
+        --point) point="${2:?--point needs a value}"; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 2 ;;
         *) break ;;
@@ -53,7 +55,7 @@ dry run, nothing is touched:
   1. (cd $fw && FEATURES=$features tools/run.sh $((defmt_s + 60))) > $out/run.txt   in the background; its new log under $fw/logs/ is the defmt log
   2. wait for that log to show the HIL image, then for $if_cli and $if_hil, then poll '$cli --connect serial:$if_cli devices' until SD is OK (restart SD up to 3 times)
   3. $cli --connect serial:$if_cli param set HOV_LEARN 0$(for p in "${params[@]}"; do printf ', then param set %s' "$p"; done)
-  4. $hil --port $if_hil --no-gz --rc virtual --no-reset --script $script > $out/hil.txt
+  4. $hil --port $if_hil --no-gz --rc virtual --no-reset${point:+ --point $point} --script $script > $out/hil.txt
   5. wait for run.sh (exit 124 is its normal end), copy its log to $out/defmt.txt
   6. $cli --connect serial:$if_cli logs get <last> -o $out/log.BIN
 afterwards the board still has the HIL image: restore the default one with: (cd $fw && tools/run.sh 20)
@@ -99,7 +101,7 @@ for p in "${params[@]}"; do
     echo "param $p: $(tail -1 "$out/setup.txt" | cut -c1-120)"
 done
 grep -h "estimator" "$out/setup.txt" | head -1
-(cd "$root" && "$hil" --port "$if_hil" --no-gz --rc virtual --no-reset --script "$script") > "$out/hil.txt" 2>&1
+(cd "$root" && "$hil" --port "$if_hil" --no-gz --rc virtual --no-reset ${point:+--point "$point"} --script "$script") > "$out/hil.txt" 2>&1
 echo "hil exit $? | $(grep 'summary' "$out/hil.txt" | cut -c1-200)"
 wait "$rp"; echo "run.sh exit $? (124 is its normal end)"
 cp "$log" "$out/defmt.txt"

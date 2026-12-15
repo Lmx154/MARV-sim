@@ -1,0 +1,48 @@
+# P5-D (PN-7): one excitation run per axis (EXC_AXIS 5: roll, pitch, yaw, thrust, in order), chirps, on the plant --point 0.8,1.25,0.060 (hover near level 607).
+# Fly with: hil/flight.sh --point 0.8,1.25,0.060 --param "EXC_AXIS 5" --param "EXC_WAVE 1" ... (EXC_SCALE stays 1.0). Climb in Altitude mode, hover trim
+# thr 0.513 in Angle mode (the stored HOV_REF_N 10.757 N: thrust = 2 thr HOV_REF_N, the level the simulator's Angle-mode hover of this plant needs, 0.5129..0.5134
+# from tools/fit/board_vs_sim.py sim), four flicks of channel 7, then land in Position mode at throttle 0.15 for 34 s as hil/abort-tilt.txt.
+center
+thr 0
+mode alt
+sleep 1
+arm_wait 30
+sleep 2
+thr 0.75
+sleep 8
+thr 0.5
+sleep 5
+thr 0.513
+sleep 1
+mode angle
+sleep 1.5
+status
+exc on
+sleep 4.0
+exc off
+sleep 0.7
+exc on
+sleep 4.0
+exc off
+sleep 0.7
+exc on
+sleep 4.0
+exc off
+sleep 0.7
+exc on
+sleep 4.0
+exc off
+sleep 0.7
+status
+thr 0.5
+mode pos
+sleep 4
+status
+thr 0.15
+sleep 34
+thr 0
+sleep 2
+disarm
+sleep 2
+status
+quit
