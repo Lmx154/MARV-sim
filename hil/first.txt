@@ -1,0 +1,55 @@
+payload 0.078
+center
+thr 0
+mode alt
+sleep 1
+arm_wait 30
+sleep 2
+thr 0.75
+sleep 8
+thr 0.5
+sleep 4
+status
+mode pos
+sleep 4
+mode angle
+thr 0.45
+sleep 2
+status
+stick 0.5 0 0
+sleep 1
+stick 0 0 0
+sleep 2
+thr 0.5
+mode pos
+sleep 3
+mode angle
+thr 0.45
+sleep 1.5
+stick 0 0.5 0
+sleep 1
+stick 0 0 0
+sleep 2
+thr 0.5
+mode pos
+sleep 3
+mode angle
+thr 0.45
+sleep 1.5
+exc on
+sleep 1.5
+exc off
+sleep 1
+status
+thr 0.5
+mode pos
+sleep 4
+status
+thr 0.15
+sleep 34
+thr 0
+sleep 2
+disarm
+sleep 2
+status
+quit

@@ -51,7 +51,7 @@ if [ "$dry" -eq 1 ]; then
     cat <<DRY
 dry run, nothing is touched:
   1. (cd $fw && FEATURES=$features tools/run.sh $((defmt_s + 60))) > $out/run.txt   in the background; its new log under $fw/logs/ is the defmt log
-  2. wait for that log to show the HIL image, then for $if_cli and $if_hil, then poll '$cli --connect serial:$if_cli devices' until SD is OK (restart SD up to 3 times)
+  2. wait for that log to show the HIL image, then for $if_cli and $if_hil, then poll '$cli --connect serial:$if_cli devices' until SD is OK (restart SD up to 3 times), then until GNSS is OK (position mode needs it)
   3. $cli --connect serial:$if_cli param set HOV_LEARN 0$(for p in "${params[@]}"; do printf ', then param set %s' "$p"; done)
   4. $hil --port $if_hil --no-gz --rc virtual --no-reset --script $script > $out/hil.txt
   5. wait for run.sh (exit 124 is its normal end), copy its log to $out/defmt.txt
@@ -92,6 +92,14 @@ for i in $(seq 1 120); do
 done
 echo "SD $sd after $i polls, restarts $restarted"
 [ "$sd" = "OK" ] || { echo "ABORT $name: SD not OK"; exit 1; }
+gn=""
+for i in $(seq 1 60); do
+    gn=$("$cli" --connect "serial:$if_cli" devices 2>/dev/null | awk '$1=="GNSS"{print $2}')
+    [ "$gn" = "OK" ] && break
+    sleep 3
+done
+echo "GNSS $gn after $i polls (position mode needs it OK; the board's receiver configures between 10 and 70 s after boot)"
+[ "$gn" = "OK" ] || { echo "ABORT $name: GNSS not OK"; exit 1; }
 "$cli" --connect "serial:$if_cli" param set HOV_LEARN 0 > "$out/setup.txt" 2>&1
 for p in "${params[@]}"; do
     read -ra nv <<< "$p"
