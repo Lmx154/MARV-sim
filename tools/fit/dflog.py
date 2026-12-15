@@ -53,8 +53,9 @@ def decode(p):
     return out, fmts
 
 
-def arrays(p):
-    """Returns {message name: numpy structured array, one field per column} (values scaled as in decode); it walks the file by the FMT records."""
+def arrays(p, only=None):
+    """Returns {message name: numpy structured array, one field per column} (values scaled as in decode); it walks the file by the FMT records.
+    With `only` (a set of names), records of other names are skipped, not decoded."""
     d = open(p, 'rb').read()
     buf = np.frombuffer(d, dtype=np.uint8)
     fmts = {128: (89, 'FMT', 'BBnNZ', 'Type,Length,Name,Format,Columns')}
@@ -69,7 +70,8 @@ def arrays(p):
         if t == 128:
             fmts[d[i + 3]] = (d[i + 4], d[i + 5:i + 9].rstrip(b'\0').decode(), d[i + 9:i + 25].rstrip(b'\0').decode(),
                               d[i + 25:i + 89].rstrip(b'\0').decode())
-        at.setdefault(t, []).append(i)
+        if only is None or t == 128 or fmts[t][1] in only:
+            at.setdefault(t, []).append(i)
         i += ln
     out = {}
     for t, offs in at.items():
