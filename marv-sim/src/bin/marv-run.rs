@@ -153,6 +153,10 @@ fn gains_from_param_file(text: &str) -> Result<Gains, String> {
     Ok(g)
 }
 
+fn vertical_filter(t: &Tuning) -> Result<Eskf, String> {
+    Eskf::with_gps_vd(t).map_err(|e| format!("Eskf (vertical): {e:?}"))
+}
+
 fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>) -> Result<Flight<E, C, A>, String> {
     if let Some(g) = PARAM_GAINS.get()
         && !flight.set_gains(*g)
@@ -2431,7 +2435,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let f = env.magnetic_field_ned.v.ok_or("magnetic_field.ned is \"ask\"")?;
             t.nav_mag_declination_rad = f[1].atan2(f[0]) as f32;
             let core: &'static mut Eskf = Box::leak(Box::new(Eskf::new(&t).map_err(|e| format!("Eskf: {e:?}"))?));
-            let vert: &'static mut Eskf = Box::leak(Box::new(Eskf::with_aiding(&t, Aiding::ImuBaro).map_err(|e| format!("Eskf (vertical): {e:?}"))?));
+            let vert: &'static mut Eskf = Box::leak(Box::new(vertical_filter(&t)?));
             let h = EskfSteer::new(core, &t).map_err(|e| format!("EskfSteer: {e:?}"))?;
             let mix = SteerMix::new(h, vert);
             let inject = scenario.yaw_inject.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
@@ -2852,7 +2856,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{MOTOR_POLES, erpm_lines, tilt_err};
+    use super::{MOTOR_POLES, erpm_lines, tilt_err, vertical_filter};
+    use fw_flight::tuning::Tuning;
+
+    #[test]
+    fn the_eskf3_vertical_filter_fuses_gps_vertical_velocity_as_the_firmware_builds_it() {
+        let f = vertical_filter(&Tuning::DEFAULT).unwrap();
+        assert!(f.gps_vd());
+    }
 
     #[test]
     fn each_plant_rotor_reports_on_its_own_dshot_line() {
