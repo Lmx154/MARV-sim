@@ -61,6 +61,8 @@ const WIND_ROTOR_DRAG_N_PER_MPS: f64 = 0.2;
 const GUST_TAU_S: f64 = 2.0;
 const GUST_STREAM: u64 = 20;
 const ENV_WORDS: [&str; 3] = ["payload", "thrust", "wind"];
+const TORQUE_RANGE_NM: (f64, f64) = (-1.0, 1.0);
+const TORQUE_HOLD_RANGE_S: (f64, f64) = (0.001, 10.0);
 const RC_WORDS: [&str; 9] = ["arm", "arm_wait", "disarm", "mode", "mission", "exc", "thr", "stick", "center"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -88,7 +90,11 @@ negative for a lighter vehicle; the total must stay >= 0.5 kg. --thrust-gain <g>
 a scale on all four rotors' thrust. The card has no drag (placeholder 0), so while wind or gust is nonzero the rotors get 0.2 N/(m/s). --point <kf_scale>,<inertia_scale>,<lag_s or -> (as marv-run): thrust coefficient and inertia scales and one motor lag, each kept inside the card's range; not together with --thrust-gain. --wind-mps <s> (0..15), --wind-from-deg <d> (0..360, meteorological: 0 = from north,
 90 = from east), --gust-mps <sd> (0..5, horizontal gusts, first-order lag 2 s). Console, at any time and in both --rc modes,
 applied at the next plant step with the plant state unchanged: payload <kg> | thrust <g> | wind <mps> <from_deg> <gust_mps>.
-`hil: env | mass ...` is printed at start and after every change.";
+`hil: env | mass ...` is printed at start and after every change.
+Faults, console or script, at any time: torque <roll> <pitch> <yaw> <s>: a body-frame torque (N m, each -1..1) added to the plant
+for <s> seconds (0.001..10) of plant time, from the next plant step; a new torque replaces the one in force. radio off|on: only
+the Rc frames stop (the board sees its receiver go silent) and come back with the radio's present state. baro off|on: only the
+Baro frames stop and come back. Each prints the board time of the last Motors frame; the torque prints it again when it ends.";
 
 const GCR: [u8; 16] = [
     0b11001, 0b11011, 0b10010, 0b10011, 0b11101, 0b10101, 0b10110, 0b10111, 0b11010, 0b01001, 0b01010, 0b01011, 0b11110,
@@ -207,6 +213,36 @@ impl Ambient {
 
 fn is_env_command(line: &str) -> bool {
     line.split_whitespace().next().is_some_and(|w| ENV_WORDS.contains(&w))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    Torque { torque_nm: [f64; 3], hold_s: f64 },
+    Radio(bool),
+    Baro(bool),
+}
+
+fn fault(line: &str) -> Option<Result<Fault, String>> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let on = |word: &str| match word {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{line}: on or off")),
+    };
+    Some(match w.as_slice() {
+        ["torque", r, p, y, s] => (|| {
+            let axis = |text: &str, name: &str| in_range(text, name, TORQUE_RANGE_NM);
+            Ok(Fault::Torque {
+                torque_nm: [axis(r, "torque roll")?, axis(p, "torque pitch")?, axis(y, "torque yaw")?],
+                hold_s: in_range(s, "torque seconds", TORQUE_HOLD_RANGE_S)?,
+            })
+        })(),
+        ["torque", ..] => Err("torque <roll> <pitch> <yaw> <s>".into()),
+        ["radio", word] => on(word).map(Fault::Radio),
+        ["baro", word] => on(word).map(Fault::Baro),
+        ["radio" | "baro", ..] => Err(format!("{line}: radio on|off or baro on|off")),
+        _ => return None,
+    })
 }
 
 fn perturbed_card(card: &Card, point: Option<Point>) -> Result<Card, String> {
@@ -551,6 +587,8 @@ struct World {
     gust_ned_mps: [f64; 2],
     carry_us: u64,
     batt_due_us: u64,
+    torque_nm: [f64; 3],
+    torque_until_us: Option<u64>,
 }
 
 fn plant_and_backend(card: &Card, env: &Env, point: Option<Point>, start: Start) -> Result<(Plant, NativeBackend, Card), String> {
@@ -621,6 +659,8 @@ impl World {
             gust_ned_mps: [0.0; 2],
             carry_us: 0,
             batt_due_us: 0,
+            torque_nm: [0.0; 3],
+            torque_until_us: None,
         };
         world.push_ambient();
         Ok(world)
@@ -652,7 +692,12 @@ impl World {
             self.carry_us -= TICK_US;
             self.plant.set_rest_voltage(Some(PACK_REST_V));
             let wind = self.wind_ned_mps(TICK_US as f64 * 1e-6);
-            let wrench = self.plant.step(levels, self.backend.truth(), wind, TICK_US);
+            let mut wrench = self.plant.step(levels, self.backend.truth(), wind, TICK_US);
+            if self.torque_until_us.is_some_and(|until| self.backend.truth().t_us < until) {
+                for (t, d) in wrench.torque_nm.iter_mut().zip(self.torque_nm) {
+                    *t += d;
+                }
+            }
             let truth = self.backend.step(&wrench, TICK_US);
             self.slow.tick(truth);
         }
@@ -781,6 +826,8 @@ struct Session<P: Port> {
     stats: Stats,
     muted: bool,
     mute_levels: Option<[u16; 4]>,
+    radio_silent: bool,
+    baro_silent: bool,
     rc_virtual: bool,
     settle_us: u64,
     base_us: Option<u64>,
@@ -806,6 +853,8 @@ impl<P: Port> Session<P> {
             stats: Stats::default(),
             muted: false,
             mute_levels: None,
+            radio_silent: false,
+            baro_silent: false,
             rc_virtual: true,
             settle_us: 0,
             base_us: None,
@@ -876,6 +925,10 @@ impl<P: Port> Session<P> {
         let dt_us = self.prev_t_us.map_or(0, |p| m.t_us.saturating_sub(p));
         self.prev_t_us = Some(m.t_us);
         self.world.advance(levels, dt_us);
+        if let Some(until) = self.world.torque_until_us.filter(|u| self.world.backend.truth().t_us >= *u) {
+            self.world.torque_until_us = None;
+            println!("hil: torque off at board t {} us (plant t {until} us)", m.t_us);
+        }
         let height_m = -self.world.backend.truth().position_m[2];
         if height_m > self.tally.height_max_m {
             self.tally.height_max_m = height_m;
@@ -895,7 +948,7 @@ impl<P: Port> Session<P> {
                 ArmPoll::TimedOut => self.arm_wait_abort(wait.timeout_us as f64 / 1e6),
             }
         }
-        if self.rc_active && m.t_us >= self.rc_due_us {
+        if self.rc_active && !self.radio_silent && m.t_us >= self.rc_due_us {
             self.rc_due_us = m.t_us + RC_PERIOD_US;
             self.queue(&hil::Message::Rc(hil::Rc { channels_us: self.radio.channels_us() }));
         }
@@ -946,6 +999,11 @@ impl<P: Port> Session<P> {
                     r.sticks.yaw_norm
                 );
             }
+            _ if fault(line).is_some() => match fault(line) {
+                Some(Ok(f)) => self.apply_fault(f, line),
+                Some(Err(e)) => println!("hil> {e}"),
+                None => {}
+            },
             _ if is_env_command(line) => match self.world.ambient.apply_console(line) {
                 Ok(()) => {
                     self.world.push_ambient();
@@ -982,6 +1040,19 @@ impl<P: Port> Session<P> {
         false
     }
 
+    fn apply_fault(&mut self, f: Fault, line: &str) {
+        let board_us = self.prev_t_us.map_or_else(|| "-".to_string(), |t| t.to_string());
+        match f {
+            Fault::Torque { torque_nm, hold_s } => {
+                self.world.torque_nm = torque_nm;
+                self.world.torque_until_us = Some(self.world.backend.truth().t_us + (hold_s * 1e6).round() as u64);
+            }
+            Fault::Radio(on) => self.radio_silent = !on,
+            Fault::Baro(on) => self.baro_silent = !on,
+        }
+        println!("hil> {line} at board t {board_us} us");
+    }
+
     fn send_sensors(&mut self) {
         let truth = self.world.backend.truth().clone();
         let imu = self.world.imu.sample(&truth);
@@ -999,7 +1070,7 @@ impl<P: Port> Session<P> {
             reply_words: replies,
         }));
         let (baro, mag, gnss) = self.world.slow.take();
-        if let Some(s) = baro {
+        if let Some(s) = baro.filter(|_| !self.baro_silent) {
             let reading: BaroReading = s.reading;
             self.queue(&hil::Message::Baro(reading));
         }
@@ -1656,5 +1727,128 @@ mod tests {
             assert_eq!(wire_level(word), level);
         }
         assert_eq!(wire_level(dshot::LineFrame::STOP.word()), 0);
+    }
+
+    #[test]
+    fn fault_words_parse_within_their_ranges_and_refuse_the_rest() {
+        assert_eq!(fault("torque 0.3 -1 1 10"), Some(Ok(Fault::Torque { torque_nm: [0.3, -1.0, 1.0], hold_s: 10.0 })));
+        assert_eq!(fault("torque 0 0 0 0.001"), Some(Ok(Fault::Torque { torque_nm: [0.0; 3], hold_s: 0.001 })));
+        assert_eq!(fault("radio off"), Some(Ok(Fault::Radio(false))));
+        assert_eq!(fault("radio on"), Some(Ok(Fault::Radio(true))));
+        assert_eq!(fault("baro off"), Some(Ok(Fault::Baro(false))));
+        assert_eq!(fault("baro  on "), Some(Ok(Fault::Baro(true))));
+        for bad in [
+            "torque 1.01 0 0 1",
+            "torque 0 -1.01 0 1",
+            "torque 0 0 nan 1",
+            "torque 0 0 0 0",
+            "torque 0 0 0 10.01",
+            "torque 0 0 0 inf",
+            "torque 0 0 0",
+            "torque",
+            "radio",
+            "radio maybe",
+            "baro off now",
+        ] {
+            assert!(matches!(fault(bad), Some(Err(_))), "{bad}");
+        }
+        for other in ["thr 0.5", "payload 0.1", "mute", "status", "arm", "exc on"] {
+            assert_eq!(fault(other), None, "{other}");
+        }
+        assert!(!is_rc_command("radio off") && !is_rc_command("baro off") && !is_rc_command("torque 0 0 0 1"));
+    }
+
+    fn feed_motors(s: &mut Session<Loopback>, from_us: u64, frames: u32) -> (usize, usize, usize) {
+        let word = dshot::LineFrame::new(dshot::Value::Throttle(dshot::Throttle::new(900).unwrap_or_else(|| unreachable!())), false).word();
+        let mut wire = Vec::new();
+        for k in 0..frames {
+            let motors = hil::Motors { seq: k, t_us: from_us + u64::from(k) * 1_000, words: [word; 4], token: 0, echo_age_us: 0 };
+            let mut frame = [0u8; hil::MAX_FRAME];
+            let n = hil::encode(&hil::Message::Motors(motors), &mut frame).unwrap_or_else(|| unreachable!());
+            wire.extend_from_slice(&frame[..n]);
+        }
+        s.port.to_pc.extend(wire);
+        s.port.from_pc.clear();
+        while !s.port.to_pc.is_empty() {
+            s.iterate(Duration::ZERO).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let (mut senses, mut rcs, mut baros) = (0, 0, 0);
+        hil::Deframer::new().feed(&s.port.from_pc, |m| match m {
+            hil::Message::Sense(_) => senses += 1,
+            hil::Message::Rc(_) => rcs += 1,
+            hil::Message::Baro(_) => baros += 1,
+            _ => {}
+        });
+        (senses, rcs, baros)
+    }
+
+    #[test]
+    fn radio_off_stops_only_the_rc_frames_and_radio_on_brings_them_back() {
+        let mut s = test_session();
+        assert!(!s.command("thr 0.4"));
+        let (senses, rcs, baros) = feed_motors(&mut s, 1_000_000, 400);
+        assert!(senses > 0 && rcs > 0 && baros > 0, "{senses} {rcs} {baros}");
+        assert!(!s.command("radio off"));
+        let (senses, rcs, baros) = feed_motors(&mut s, 1_400_000, 400);
+        assert!(senses > 0 && baros > 0, "{senses} {baros}");
+        assert_eq!(rcs, 0);
+        assert!(!s.command("stick 0.2 0 0"));
+        assert_eq!(feed_motors(&mut s, 1_800_000, 400).1, 0);
+        assert!(!s.command("radio on"));
+        let mut channels = Vec::new();
+        feed_motors(&mut s, 2_200_000, 400);
+        hil::Deframer::new().feed(&s.port.from_pc, |m| {
+            if let hil::Message::Rc(rc) = m {
+                channels.push(rc.channels_us);
+            }
+        });
+        assert!(!channels.is_empty());
+        assert!(channels.iter().all(|c| c[0] == 1580), "{:?}", channels.first());
+    }
+
+    #[test]
+    fn baro_off_stops_only_the_baro_frames_and_baro_on_brings_them_back() {
+        let mut s = test_session();
+        assert!(!s.command("thr 0"));
+        assert!(feed_motors(&mut s, 1_000_000, 400).2 > 0);
+        assert!(!s.command("baro off"));
+        let (senses, rcs, baros) = feed_motors(&mut s, 1_400_000, 1_200);
+        assert!(senses > 0 && rcs > 0, "{senses} {rcs}");
+        assert_eq!(baros, 0);
+        assert!(!s.command("baro on"));
+        assert!(feed_motors(&mut s, 2_600_000, 400).2 > 0);
+    }
+
+    fn roll_rate_after(command: Option<&str>, steps_us: &[u64]) -> Vec<f64> {
+        let mut s = test_session();
+        let (plant, backend, _) = plant_and_backend(&card(), &env(), None, Start::Air).unwrap_or_else(|e| panic!("{e}"));
+        (s.world.plant, s.world.backend) = (plant, backend);
+        if let Some(line) = command {
+            assert!(!s.command(line));
+        }
+        steps_us
+            .iter()
+            .map(|dt| {
+                s.world.advance([900; 4], *dt);
+                s.world.backend.truth().rates_rads[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn torque_is_added_for_its_hold_of_plant_time_and_then_ends() {
+        let steps = [10_000, 10_000];
+        let calm = roll_rate_after(None, &steps);
+        let short = roll_rate_after(Some("torque 0.2 0 0 0.01"), &steps);
+        let long = roll_rate_after(Some("torque 0.2 0 0 0.02"), &steps);
+        let kick = short[0] - calm[0];
+        assert!(kick > 0.05, "{kick}");
+        assert!(((short[1] - calm[1]) / kick - 1.0).abs() < 0.05, "{short:?} {calm:?}");
+        assert!(((long[1] - calm[1]) / kick - 2.0).abs() < 0.1, "{long:?} {calm:?}");
+        let mut s = test_session();
+        assert!(!s.command("torque 0.2 0 0 0.01"));
+        assert!(s.world.torque_until_us.is_some());
+        assert!(!s.command("torque 2 0 0 0.01"));
+        assert_eq!(s.world.torque_nm, [0.2, 0.0, 0.0]);
     }
 }
