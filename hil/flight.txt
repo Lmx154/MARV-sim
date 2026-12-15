@@ -1,0 +1,49 @@
+center
+thr 0
+mode alt
+sleep 8
+arm
+sleep 2
+thr 0.75
+sleep 4
+center
+sleep 6
+stick 0.5 0 0
+sleep 1.5
+center
+sleep 2.5
+stick -0.5 0 0
+sleep 1.5
+center
+sleep 2.5
+stick 0 0.5 0
+sleep 1.5
+center
+sleep 2.5
+stick 0 -0.5 0
+sleep 1.5
+center
+sleep 2.5
+stick 0 0 0.5
+sleep 2
+center
+sleep 3
+status
+mode pos
+sleep 15
+status
+stick 0 0.6 0
+sleep 3
+center
+sleep 6
+status
+mode alt
+thr 0.2
+sleep 24
+status
+thr 0
+sleep 2
+disarm
+sleep 2
+status
+quit

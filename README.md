@@ -34,6 +34,10 @@ repository), then the board flies this plant over USB:
 cargo run -q --release -p marv-sim --bin marv-hil -- --script hil/hop.txt --no-gz
 ```
 
+Tuning tools (outputs go to a directory you name, outside the repo): `python3 -I tools/matrix.py --out-dir <dir>` runs estimator x
+controller x scenario x plant x seed through marv-run (`--params <file>`); `hil/flight.sh <dir> <name>` flashes the HIL build with the
+firmware's `tools/run.sh`, flies `hil/flight.txt`, fetches the log and says how to restore the default image; `tools/flight_log.py` analyses it.
+
 ## Check
 
 ```
