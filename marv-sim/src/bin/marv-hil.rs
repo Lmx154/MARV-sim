@@ -61,7 +61,7 @@ const WIND_ROTOR_DRAG_N_PER_MPS: f64 = 0.2;
 const GUST_TAU_S: f64 = 2.0;
 const GUST_STREAM: u64 = 20;
 const ENV_WORDS: [&str; 3] = ["payload", "thrust", "wind"];
-const RC_WORDS: [&str; 8] = ["arm", "arm_wait", "disarm", "mode", "mission", "thr", "stick", "center"];
+const RC_WORDS: [&str; 9] = ["arm", "arm_wait", "disarm", "mode", "mission", "exc", "thr", "stick", "center"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
@@ -72,7 +72,7 @@ const USAGE: &str = "usage: marv-hil [--port /dev/serial/by-id/...-if02] [--card
                 [--rc virtual|none] [--settle <s>] [--payload-kg <kg>] [--thrust-gain <g>]
                 [--point <kf_scale>,<inertia_scale>,<lag_s or ->]
                 [--wind-mps <s>] [--wind-from-deg <d>] [--gust-mps <sd>]
-Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | arm_wait <s> | disarm | mode angle|alt|pos | mission on|off |
+Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | arm_wait <s> | disarm | mode angle|alt|pos | mission on|off | exc on|off |
 thr <0..1> | stick <roll> <pitch> <yaw> (-1..1) | center | status | mute | quit. Rc frames start with the first such command.
 arm_wait <s> arms like a pilot who waits for the vehicle: arm switch low, then high; if any motor level is above 0 within 1 s
 the script goes on, else the switch goes low and it tries again; after <s> seconds of the board's clock it stops with a message
@@ -421,6 +421,7 @@ struct Radio {
     arm: bool,
     mode: Switch3,
     mission: bool,
+    excite: bool,
     sticks: Sticks,
 }
 
@@ -430,6 +431,7 @@ impl Radio {
             arm: false,
             mode: Switch3::High,
             mission: false,
+            excite: false,
             sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.0, yaw_norm: 0.0 },
         }
     }
@@ -452,6 +454,8 @@ impl Radio {
             }
             ["mission", "on"] => self.mission = true,
             ["mission", "off"] => self.mission = false,
+            ["exc", "on"] => self.excite = true,
+            ["exc", "off"] => self.excite = false,
             ["thr", t] => self.sticks.throttle_norm = num(t, 0.0, 1.0)?,
             ["stick", r, p, y] => {
                 self.sticks.roll_norm = num(r, -1.0, 1.0)?;
@@ -479,7 +483,7 @@ impl Radio {
                 Switch3::Middle => RC_CENTER_US,
                 Switch3::High => RC_MODE_HIGH_US,
             },
-            RC_CENTER_US,
+            switch(self.excite),
             switch(self.mission),
             RC_SWITCH_LOW_US,
         ];
@@ -1355,6 +1359,33 @@ mod tests {
         assert_eq!((poll, switch), (ArmPoll::TimedOut, false));
         assert_eq!(took_us, 10_000_000);
         assert!(rises >= 6, "{rises}");
+    }
+
+    #[test]
+    fn exc_words_drive_channel_7_only_and_it_starts_off() {
+        let mut r = Radio::new();
+        assert!(is_rc_command("exc on") && is_rc_command("exc off"));
+        assert_eq!(r.channels_us()[6], 1000);
+        r.apply("exc on").unwrap();
+        assert_eq!(r.channels_us()[6], 2000);
+        let on = r.channels_us();
+        r.apply("exc off").unwrap();
+        let off = r.channels_us();
+        assert_eq!(off[6], 1000);
+        for i in (0..off.len()).filter(|&i| i != 6) {
+            assert_eq!(on[i], off[i], "channel {}", i + 1);
+        }
+    }
+
+    #[test]
+    fn no_other_word_moves_channel_7() {
+        let mut r = Radio::new();
+        for line in ["arm", "mode angle", "mission on", "thr 0.5", "stick 0.1 0.1 0.1", "center", "disarm"] {
+            r.apply(line).unwrap();
+            assert_eq!(r.channels_us()[6], 1000, "{line}");
+        }
+        assert!(r.apply("exc maybe").is_err());
+        assert!(r.apply("exc").is_err());
     }
 
     #[test]
