@@ -88,6 +88,7 @@ pub struct Counts {
     pub gnd: u64,
     pub pil: u64,
     pub nki: u64,
+    pub exc: u64,
 }
 
 pub struct Log {
@@ -182,6 +183,13 @@ impl Log {
         let n = dflog::encode_rcs(&mut buf, t_us, roll_pitch_throttle_yaw_norm, arm);
         self.append(&buf, n);
         self.counts.rcs += 1;
+    }
+
+    pub fn exc(&mut self, t_us: u64, l: &fw_flight::excite::ExcLog) {
+        let mut buf = [0u8; 64];
+        let n = dflog::encode_exc(&mut buf, t_us, l.ax, l.st, l.val_any);
+        self.append(&buf, n);
+        self.counts.exc += 1;
     }
 
     pub fn nki(&mut self, t_us: u64, inst: u8, src: u8, inn_meas: f32, var_meas2: f32, ok: u8) {

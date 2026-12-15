@@ -65,6 +65,7 @@ pub struct Scenario {
     pub disturbances: Vec<Disturbance>,
     pub payload: Payload,
     pub hover_ref_n: Option<f64>,
+    pub excite: Option<fw_flight::excite::Settings>,
     pub verdict: Verdict,
 }
 
@@ -325,6 +326,12 @@ pub enum Verdict {
         step_angle_deg: f64,
         climb_skip_s: f64,
         climb_window_s: f64,
+    },
+    Excite {
+        axes: Vec<u8>,
+        max_peak_tilt_deg: f64,
+        motor_floor_level: u16,
+        motor_max_level: u16,
     },
 }
 
@@ -602,7 +609,8 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
         "adapt" => &["adoptions", "entry_compare", "adopt_bound_s", "max_ref_error_pct", "entry_window_s", "max_saturated_pct",
             "max_height_error_m"],
         "heavy_rig" => &["settle_window_s", "step_angle_deg", "climb_skip_s", "climb_window_s"],
-        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\", \"adapt\" or \"heavy_rig\""
+        "excite" => &["axes", "max_peak_tilt_deg", "motor_floor_level", "motor_max_level"],
+        _ => return Err("verdict.check: must be \"hover\", \"steps\", \"stick_sign\", \"rc_loss\", \"alt_hold\", \"pos_hold\", \"takeoff_land\", \"adapt\", \"heavy_rig\" or \"excite\""
             .to_string()),
     };
     known_keys(v, "verdict", &[&["check"], keys].concat())?;
@@ -733,6 +741,26 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
                 climb_window_s: positive("climb_window_s")?,
             }
         }
+        "excite" => {
+            let bad = || "verdict.axes: a non-empty list of \"roll\", \"pitch\", \"yaw\" or \"thrust\"".to_string();
+            let mut axes = Vec::new();
+            for a in get(v, "verdict", "axes")?.as_array().ok_or_else(bad)? {
+                axes.push(axis_code(a.as_str().ok_or_else(bad)?).filter(|&c| (1..=4).contains(&c)).ok_or_else(bad)?);
+            }
+            if axes.is_empty() {
+                return Err(bad());
+            }
+            let level = |key: &str| match f(key)? {
+                x if (0.0..=2000.0).contains(&x) && x.fract() == 0.0 => Ok(x as u16),
+                _ => Err(format!("verdict.{key}: must be a whole DShot level 0 to 2000")),
+            };
+            Verdict::Excite {
+                axes,
+                max_peak_tilt_deg: f("max_peak_tilt_deg")?,
+                motor_floor_level: level("motor_floor_level")?,
+                motor_max_level: level("motor_max_level")?,
+            }
+        }
         _ => Verdict::RcLoss {
             on_high_s: f("on_high_s")?,
             low_s: f("low_s")?,
@@ -747,6 +775,43 @@ fn verdict(root: &Table) -> Result<Verdict, String> {
             off_bound_s: f("off_bound_s")?,
         },
     })
+}
+
+fn axis_code(word: &str) -> Option<u8> {
+    use fw_flight::excite::{AXIS_NEXT, AXIS_OFF, AXIS_PITCH, AXIS_ROLL, AXIS_THRUST, AXIS_YAW};
+    match word {
+        "off" => Some(AXIS_OFF),
+        "roll" => Some(AXIS_ROLL),
+        "pitch" => Some(AXIS_PITCH),
+        "yaw" => Some(AXIS_YAW),
+        "thrust" => Some(AXIS_THRUST),
+        "next" => Some(AXIS_NEXT),
+        _ => None,
+    }
+}
+
+fn excite(root: &Table) -> Result<Option<fw_flight::excite::Settings>, String> {
+    use fw_flight::excite::{Settings, WAVE_CHIRP, WAVE_DOUBLET};
+    let t = match root.get("excite") {
+        None => return Ok(None),
+        Some(Value::Table(t)) => t,
+        Some(_) => return Err("excite: must be a table".to_string()),
+    };
+    known_keys(t, "excite", &["axis", "wave", "scale"])?;
+    let axis = get(t, "excite", "axis")?
+        .as_str()
+        .and_then(axis_code)
+        .ok_or("excite.axis: must be \"off\", \"roll\", \"pitch\", \"yaw\", \"thrust\" or \"next\"")?;
+    let wave = match get(t, "excite", "wave")?.as_str() {
+        Some("doublet") => WAVE_DOUBLET,
+        Some("chirp") => WAVE_CHIRP,
+        _ => return Err("excite.wave: must be \"doublet\" or \"chirp\"".to_string()),
+    };
+    let settings = Settings { axis, wave, scale_frac: scalar_any(t, "excite", "scale")? as f32 };
+    if !settings.in_range() {
+        return Err(format!("excite: {settings:?} is outside the firmware's Settings::in_range"));
+    }
+    Ok(Some(settings))
 }
 
 fn pairs(t: &Table, table: &str, key: &str) -> Result<Vec<Window>, String> {
@@ -821,7 +886,7 @@ impl Scenario {
     pub fn parse(text: &str) -> Result<Scenario, String> {
         let root: Table = text.parse().map_err(|e: toml::de::Error| format!("toml: {}", e.to_string().trim_end()))?;
         for key in root.keys() {
-            if !["scenario", "initial", "pilot", "rc", "disturbance", "plant", "hover", "verdict"].contains(&key.as_str()) {
+            if !["scenario", "initial", "pilot", "rc", "disturbance", "plant", "hover", "excite", "verdict"].contains(&key.as_str()) {
                 return Err(format!("{key}: unknown table"));
             }
         }
@@ -1235,6 +1300,7 @@ impl Scenario {
                 }
                 Some(_) => return Err("hover: must be a table".to_string()),
             },
+            excite: excite(&root)?,
             verdict: verdict(&root)?,
         })
     }

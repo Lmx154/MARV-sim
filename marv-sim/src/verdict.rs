@@ -62,6 +62,16 @@ pub struct Trace {
     pub angle_p_per_s: f64,
     pub angle_max_rad: f64,
     pub battery_end_us: u64,
+    pub exc: Vec<ExcStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExcStep {
+    pub t_us: u64,
+    pub ax: u8,
+    pub st: u8,
+    pub val_any: f32,
+    pub levels: [u16; 4],
 }
 
 pub struct Check {
@@ -214,6 +224,7 @@ pub fn judge(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
         Verdict::TakeoffLand { .. } => takeoff_land(verdict, trace),
         Verdict::Adapt { .. } => adapt(verdict, trace),
         Verdict::HeavyRig { .. } => heavy_rig(verdict, trace),
+        Verdict::Excite { .. } => excite(verdict, trace),
     }
 }
 
@@ -1113,4 +1124,97 @@ pub fn heavy_rig(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) 
         mean(between(trace, h0, h0.saturating_add(us(settle_window_s))).map(|s| s.thrust_n)),
         mean(between(trace, w0, h1).map(|s| s.thrust_n))));
     (checks, notes)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExcRun {
+    pub axis: u8,
+    pub start_us: u64,
+    pub end_us: u64,
+    pub end: Option<u8>,
+    pub steps: usize,
+    pub start_tilt_deg: f64,
+    pub peak_tilt_deg: f64,
+    pub peak_rate_deg_per_s: f64,
+    pub peak_heading_deg: f64,
+    pub level_min: u16,
+    pub level_max: u16,
+}
+
+pub fn excite_runs(trace: &Trace) -> (Vec<ExcRun>, Vec<(u64, u8, u8)>) {
+    let (mut runs, mut refusals): (Vec<ExcRun>, Vec<(u64, u8, u8)>) = (Vec::new(), Vec::new());
+    let mut open: Option<ExcRun> = None;
+    for e in &trace.exc {
+        let fresh = |e: &ExcStep| ExcRun { axis: e.ax, start_us: e.t_us, end_us: e.t_us, end: None, steps: 0, start_tilt_deg: 0.0, peak_tilt_deg: 0.0,
+            peak_rate_deg_per_s: 0.0, peak_heading_deg: 0.0, level_min: u16::MAX, level_max: 0 };
+        match e.st {
+            1 => {
+                let r = open.get_or_insert_with(|| fresh(e));
+                r.steps += 1;
+                r.end_us = e.t_us;
+                r.level_min = r.level_min.min(*e.levels.iter().min().unwrap_or(&0));
+                r.level_max = r.level_max.max(*e.levels.iter().max().unwrap_or(&0));
+            }
+            2..=19 => {
+                let mut r = open.take().unwrap_or_else(|| fresh(e));
+                r.end = Some(e.st);
+                r.end_us = e.t_us;
+                runs.push(r);
+            }
+            _ => refusals.push((e.t_us, e.ax, e.st)),
+        }
+    }
+    runs.extend(open);
+    for r in &mut runs {
+        let inside: Vec<&Sample> = trace.steps.iter().filter(|s| s.t_us >= r.start_us && s.t_us <= r.end_us).collect();
+        r.peak_tilt_deg = largest_or_zero(inside.iter().map(|s| tilt_deg(s.truth_quat)));
+        r.peak_rate_deg_per_s = largest_or_zero(inside.iter().map(|s| s.truth_rates_rads.iter().map(|w| w * w).sum::<f64>().sqrt().to_degrees()));
+        if let Some(first) = inside.first() {
+            r.start_tilt_deg = tilt_deg(first.truth_quat);
+            let y0 = euler_deg(first.truth_quat)[2];
+            r.peak_heading_deg = largest_or_zero(inside.iter().map(|s| wrap_deg(euler_deg(s.truth_quat)[2] - y0).abs()));
+        }
+    }
+    (runs, refusals)
+}
+
+pub fn axis_name(axis: u8) -> &'static str {
+    match axis {
+        1 => "roll",
+        2 => "pitch",
+        3 => "yaw",
+        4 => "thrust",
+        _ => "?",
+    }
+}
+
+pub fn excite_line(index: usize, wave: &str, r: &ExcRun) -> String {
+    format!("EXC run {} axis {} wave {wave} end {} from {:.3} s to {:.3} s steps {} start_tilt_deg {:.3} peak_tilt_deg {:.3} peak_rate_deg_per_s {:.2} peak_heading_deg {:.3} \
+motor_level_min {} motor_level_max {}", index + 1, axis_name(r.axis), r.end.map_or("none".to_string(), |e| e.to_string()),
+        secs(r.start_us), secs(r.end_us), r.steps, r.start_tilt_deg, r.peak_tilt_deg, r.peak_rate_deg_per_s, r.peak_heading_deg,
+        if r.steps == 0 { 0 } else { r.level_min }, r.level_max)
+}
+
+pub fn excite(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
+    let Verdict::Excite { ref axes, max_peak_tilt_deg, motor_floor_level, motor_max_level } = *verdict else {
+        unreachable!("excite is called with an excite verdict")
+    };
+    let (runs, refusals) = excite_runs(trace);
+    let got: Vec<&str> = runs.iter().map(|r| axis_name(r.axis)).collect();
+    let want: Vec<&str> = axes.iter().map(|&a| axis_name(a)).collect();
+    let ended: Vec<String> = runs.iter().map(|r| r.end.map_or("none".to_string(), |e| e.to_string())).collect();
+    let ran = runs.iter().filter(|r| r.steps > 0).collect::<Vec<_>>();
+    let level_min = ran.iter().map(|r| f64::from(r.level_min)).fold(f64::INFINITY, f64::min);
+    let level_max = ran.iter().map(|r| f64::from(r.level_max)).fold(0.0, f64::max);
+    let checks = vec![
+        Check { name: "runs".into(), measured: format!("{}", runs.len()), limit: format!("=={}", axes.len()), pass: runs.len() == axes.len() },
+        Check { name: "run_order".into(), measured: got.join(","), limit: format!("=={}", want.join(",")), pass: got == want },
+        Check { name: "run_end_codes".into(), measured: ended.join(","), limit: "all==2".into(), pass: !runs.is_empty() && runs.iter().all(|r| r.end == Some(2)) },
+        Check { name: "refusals".into(), measured: format!("{}", refusals.len()), limit: "==0".into(), pass: refusals.is_empty() },
+        at_most("peak_truth_tilt_deg", largest_or_zero(runs.iter().map(|r| r.peak_tilt_deg)), max_peak_tilt_deg),
+        above("motor_level_min", if ran.is_empty() { f64::NAN } else { level_min }, f64::from(motor_floor_level)),
+        Check { name: "motor_level_max".into(), measured: format!("{level_max:.4}"), limit: format!("<{motor_max_level}"),
+            pass: !ran.is_empty() && level_max < f64::from(motor_max_level) },
+    ];
+    (checks, Vec::new())
 }

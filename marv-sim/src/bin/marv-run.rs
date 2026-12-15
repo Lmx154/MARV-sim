@@ -34,7 +34,7 @@ use marv_sim::rng::Rng;
 use marv_sim::scenario::{Air, Cell, GnssJump, Ground, MagFaultKind, Map, MotorThrust, Point, Push, RcRow, Rotors, Scenario, Spread, ThrustGain, WindStep};
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo_m};
-use marv_sim::verdict::{Adoption, Check, Sample, Trace, judge};
+use marv_sim::verdict::{Adoption, Check, ExcStep, Sample, Trace, excite_line, excite_runs, judge};
 use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
 use std::cell::{Cell as StdCell, RefCell};
 use std::io::Write;
@@ -172,6 +172,15 @@ fn apply_hover<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, 
         && !flight.set_hover_settings(Settings { ref_n: r as f32, source: Source::Seed, ..Settings::DEFAULT })
     {
         return Err(format!("hover.ref_n = {r}: Flight::set_hover_settings refused it"));
+    }
+    Ok(flight)
+}
+
+fn apply_excite<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>, scenario: &Scenario) -> Result<Flight<E, C, A>, String> {
+    if let Some(s) = scenario.excite
+        && !flight.set_excitation(s)
+    {
+        return Err(format!("[excite] {s:?}: Flight::set_excitation refused it"));
     }
     Ok(flight)
 }
@@ -1745,6 +1754,11 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             out.nav.t_us -= off;
             let ground = std::mem::replace(&mut contact, false);
             newest = (out.t_us, out.motors);
+            if let Some(l) = flight.excitation_log() {
+                log.exc(out.t_us, &l);
+                trace.exc.push(ExcStep { t_us: out.t_us, ax: l.ax, st: l.st, val_any: l.val_any,
+                    levels: out.motors.throttles().map_or([0; 4], |t| t.map(|x| x.level())) });
+            }
             if let Some(sh) = shadow.as_deref_mut() {
                 let mut truth_f = truth.clone();
                 truth_f.t_us += off;
@@ -2416,12 +2430,12 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     let (ran, flight_steps, mut trace, ho) = match steer_cfg {
         None | Some(SteerCfg { est: EstKind::Mahony, .. }) => {
             let flight = Flight::new(Mahony::new(&tuning), SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::MahonyBaro }) => {
             let flight = Flight::new(MahonyBaro::new(&tuning), SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Eskf3 }) => {
@@ -2436,25 +2450,25 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let hold = scenario.yaw_hold.map(|y| (y.at_us + preroll.unwrap_or(0) * TICK_US, y.yaw_rad as f32));
             let est = Mix3 { mix, info: info3.clone(), inject, hold, last_yaw: None };
             let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Ekf1 }) => {
             let est = LabSteering { est: Contract::new(Ekf1::new(&tuning)), info: info.clone() };
             let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Ekf2 }) => {
             let est = Lab2Steering { est: Contract::new(Ekf2::new(&tuning)), info: info.clone() };
             let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(SteerCfg { est: EstKind::Ukf2 }) => {
             let est = Lab3Steering { est: Contract::new(Ukf2::new(&tuning)), info: info.clone() };
             let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
         Some(cfg) => {
@@ -2465,7 +2479,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             let eskf = Eskf::with_aiding(&t, aiding).map_err(|e| format!("Eskf: {e:?}"))?;
             let est = Steering { eskf, info: info.clone() };
             let flight = Flight::new(est, SimCtl::new(&tuning, &ctl_fallbacks), CardAllocator::new(), &tuning, handshake, fw_flight::hover_ref::Settings::DEFAULT.ref_n);
-            let flight = apply_hover(apply_param_gains(flight)?, scenario)?;
+            let flight = apply_excite(apply_hover(apply_param_gains(flight)?, scenario)?, scenario)?;
             run(flight, &mut world, scenario, pilot.as_mut(), ticks, &mut log, shadow.as_deref_mut(), steer.as_mut(), preroll.unwrap_or(0))
         }
     };
@@ -2553,6 +2567,13 @@ vh_ms {:.4} vz_ms {:.4}",
         if kept { format!("log           {}", out.display()) } else { "log           not kept (every check passed)".to_string() },
     ];
     summary.extend(gains_line);
+    if let Some(x) = scenario.excite {
+        let (runs, refusals) = excite_runs(&trace);
+        let wave = if x.wave == fw_flight::excite::WAVE_CHIRP { "chirp" } else { "doublet" };
+        summary.push(format!("excite        axis {} wave {wave} scale {} records EXC {}: {} runs, {} refusals", x.axis, x.scale_frac, c.exc, runs.len(), refusals.len()));
+        summary.extend(runs.iter().enumerate().map(|(i, r)| excite_line(i, wave, r)));
+        summary.extend(refusals.iter().map(|&(t, ax, st)| format!("EXC refusal at {:.3} s axis {ax} code {st}", t as f64 * 1e-6)));
+    }
     if let Some(p) = &pilot {
         summary.push(format!("records       GND {}, PIL {}", c.gnd, c.pil));
         summary.push(format!("pilot         full collective / m g = {:.4} (nominal card)", p.full_ratio()));

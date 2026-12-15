@@ -1,0 +1,42 @@
+# In-flight excitation, doublets (P1-C firmware generator, P1-E): the hover preamble ("arm in the air", run with
+# `--estimator eskf3 --preroll 2.0`), Angle mode (the mode switch low), throttle 0.487 (the sim's Angle-mode hover), sticks centred, and four flicks of
+# the channel-7 switch with EXC_AXIS 5 ("next in order"): roll, pitch, yaw, thrust. A flick is `excite` low, then high, and the
+# switch stays high through the 0.5 s delay and the run: the firmware ends a run at once when it sees the switch low.
+# Each run is a 100 ms torque doublet (or 500 ms thrust doublet) and, for torque, a 1 s tail, so 1.2 s (1.0 s) after the delay.
+[scenario]
+name = "excite"
+duration_s = 16.0
+
+[initial]
+position_ned_m = [0.0, 0.0, 0.0]
+velocity_ned_ms = [0.0, 0.0, 0.0]
+roll_pitch_yaw_deg = [0.0, 0.0, 0.0]
+rates_rads = [0.0, 0.0, 0.0]
+rotors = "hover"
+
+[excite]
+axis = "next"
+wave = "doublet"
+scale = 1.0
+
+[rc]
+script = [
+  { t_s = 0.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.0, arm = false, excite = false },   # switch off, throttle 0
+  { t_s = 0.020, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.0, arm = true,  excite = false },   # arm
+  { t_s = 0.040, roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = false },   # throttle 0.487, near hover (0.485 sinks 0.5 m/s and 0.49 climbs 1 m/s at 16 s); channel 7 low is seen
+  { t_s = 3.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = true },    # flick 1: roll
+  { t_s = 5.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = false },
+  { t_s = 6.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = true },    # flick 2: pitch
+  { t_s = 8.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = false },
+  { t_s = 9.0,   roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = true },    # flick 3: yaw
+  { t_s = 11.0,  roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = false },
+  { t_s = 12.0,  roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = true },    # flick 4: thrust
+  { t_s = 14.0,  roll = 0.0, pitch = 0.0, yaw = 0.0, throttle = 0.487, arm = true,  excite = false },
+]
+
+[verdict]
+check = "excite"
+axes = ["roll", "pitch", "yaw", "thrust"]
+max_peak_tilt_deg = 10.0       # firmware abort limit COS_TILT_ABORT_RATIO (excite.rs, 10 deg); DECISION.txt C.6: 5 deg start gate + 5 deg excursion
+motor_floor_level = 111.0      # card idle_level (marv-card/marv.toml, 111 = 5.5 % of the range): a motor at or below it is at its floor
+motor_max_level = 2000.0       # card level_max (marv-card/marv.toml, DShot Throttle::MAX_LEVEL): a motor at it is at its maximum
