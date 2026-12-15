@@ -44,6 +44,7 @@ const RC_MODE_LOW_US: u16 = 1100;
 const RC_MODE_HIGH_US: u16 = 1900;
 const ARM_LOW_US: u64 = 500_000;
 const ARM_HIGH_US: u64 = 1_000_000;
+const ARM_PC_SLACK: Duration = Duration::from_secs(2);
 const READ_WAIT: Duration = Duration::from_millis(2);
 const SETTLE_DEFAULT_S: f64 = 12.0;
 const RTT_BUCKET_US: u64 = 10;
@@ -671,11 +672,22 @@ struct ArmWait {
     start_us: Option<u64>,
     phase_us: u64,
     high: bool,
+    pc_deadline: Instant,
 }
 
 impl ArmWait {
     fn new(timeout_s: f64) -> ArmWait {
-        ArmWait { timeout_us: (timeout_s * 1e6) as u64, start_us: None, phase_us: 0, high: false }
+        ArmWait {
+            timeout_us: (timeout_s * 1e6) as u64,
+            start_us: None,
+            phase_us: 0,
+            high: false,
+            pc_deadline: Instant::now() + Duration::from_secs_f64(timeout_s) + ARM_PC_SLACK,
+        }
+    }
+
+    fn pc_expired(&self, now: Instant) -> bool {
+        now >= self.pc_deadline
     }
 
     fn step(&mut self, t_us: u64, motor_on: bool, arm_switch: &mut bool) -> ArmPoll {
@@ -876,12 +888,7 @@ impl<P: Port> Session<P> {
                     ARM_WAITING.store(false, Ordering::SeqCst);
                     println!("hil> arm_wait: armed after {:.1} s", m.t_us.saturating_sub(wait.start_us.unwrap_or(m.t_us)) as f64 / 1e6);
                 }
-                ArmPoll::TimedOut => {
-                    self.arm_wait = None;
-                    self.arm_failed = true;
-                    ARM_WAITING.store(false, Ordering::SeqCst);
-                    println!("hil> arm_wait: the vehicle did not arm within {:.1} s, arm switch low, script stopped", wait.timeout_us as f64 / 1e6);
-                }
+                ArmPoll::TimedOut => self.arm_wait_abort(wait.timeout_us as f64 / 1e6),
             }
         }
         if self.rc_active && m.t_us >= self.rc_due_us {
@@ -896,6 +903,21 @@ impl<P: Port> Session<P> {
             self.stats.rtt_us = Some(rtt_us);
             self.tally.record_rtt(rtt_us);
         }
+    }
+
+    fn arm_wait_abort(&mut self, timeout_s: f64) {
+        self.arm_wait = None;
+        self.arm_failed = true;
+        self.radio.arm = false;
+        self.radio.sticks.throttle_norm = 0.0;
+        self.rc_active = true;
+        println!("hil> arm_wait: the vehicle did not arm within {timeout_s:.1} s, arm switch low, script stopped");
+        self.queue(&hil::Message::Rc(hil::Rc { channels_us: self.radio.channels_us() }));
+        if let Err(e) = self.port.write_all_bytes(&self.tx) {
+            eprintln!("marv-hil: the low arm switch could not be sent: {e}");
+        }
+        self.tx.clear();
+        ARM_WAITING.store(false, Ordering::SeqCst);
     }
 
     fn command(&mut self, line: &str) -> bool {
@@ -1117,6 +1139,9 @@ fn drive<P: Port>(session: &mut Session<P>, args: &Args, gz: Option<&(UdpSocket,
         }
         pending = held;
         session.iterate(READ_WAIT)?;
+        if let Some(wait) = session.arm_wait.filter(|w| w.pc_expired(Instant::now())) {
+            session.arm_wait_abort(wait.timeout_us as f64 / 1e6);
+        }
         if session.arm_failed {
             return Err("arm_wait: the vehicle did not arm in time".into());
         }
@@ -1260,6 +1285,53 @@ mod tests {
             }
             t_us += 1_000;
         }
+    }
+
+    fn test_session() -> Session<Loopback> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut args = parse(&[]).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no args"));
+        args.card = root.join("marv-card/marv.toml");
+        args.env = root.join("env/default.toml");
+        Session::new(Loopback::default(), World::new(&args).unwrap_or_else(|e| panic!("{e}")))
+    }
+
+    fn sent_rc_frames(bytes: &[u8]) -> Vec<[u16; hil::RC_CHANNELS]> {
+        let mut out = Vec::new();
+        hil::Deframer::new().feed(bytes, |m| {
+            if let hil::Message::Rc(rc) = m {
+                out.push(rc.channels_us);
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn arm_wait_timeout_sends_an_rc_frame_with_the_arm_switch_low_and_throttle_zero_before_returning() {
+        let mut s = test_session();
+        s.radio.arm = true;
+        s.radio.sticks.throttle_norm = 0.8;
+        s.arm_wait = Some(ArmWait::new(5.0));
+        s.arm_wait_abort(5.0);
+        assert!(s.arm_failed && s.arm_wait.is_none());
+        assert!(s.tx.is_empty());
+        let frames = sent_rc_frames(&s.port.from_pc);
+        assert_eq!(frames.len(), 1);
+        assert!(!fw_settings::rc::arm_switch(frames[0][4]));
+        assert_eq!(frames[0][2], RC_THROTTLE_MIN_US as u16);
+    }
+
+    #[test]
+    fn arm_wait_times_out_on_the_pc_clock_when_the_board_sends_no_motor_frames() {
+        let wait = ArmWait::new(1.0);
+        let now = Instant::now();
+        assert!(!wait.pc_expired(now));
+        assert!(wait.pc_expired(now + Duration::from_secs(1) + ARM_PC_SLACK + Duration::from_millis(100)));
+        let mut s = test_session();
+        s.arm_wait = Some(wait);
+        s.radio.arm = true;
+        s.arm_wait_abort(1.0);
+        assert!(!s.radio.arm && s.arm_failed);
+        assert_eq!(sent_rc_frames(&s.port.from_pc).len(), 1);
     }
 
     #[test]

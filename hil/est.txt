@@ -1,5 +1,6 @@
 center
 thr 0
+sleep 2
 status
 arm_wait 30
 sleep 2
