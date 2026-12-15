@@ -18,7 +18,7 @@ Gate, as fixed before any board log of this package was identified (the PN-7 tex
   tau + Td: for every board flight, (board - mean of the three simulator flights) - extra delay of the HIL link, within 2.7 ms (roll, pitch) and 9.1 ms
     (yaw); the extra delay is read from the link-delay file written before the identifier ran on any board log (UNKNOWN there: reported UNKNOWN,
     not judged). Yaw against 2.7 ms is printed too. The same with the mean of the board flights is printed for information.
-  A wave passes when all of its quantities pass. Overall, as PN-5: the gate passes when at least one wave passes; both are printed.
+  A wave passes when all of its quantities pass. Overall (owner's correction, PN-7 says every board estimate): the gate passes only when BOTH waves pass; each is printed.
 Reported apart, not gated: r_up and r_dn of the truth, the identifier's error against each, per-flight values.
 
 The link probe (subcommand link) fits, to the eRPM the board logged, the rotor speed the logged motor levels would give through the plant's first-order
@@ -351,8 +351,8 @@ def cmd_gate(a):
                 ok_all &= each and means
         verdicts[wave] = ok_all
         print(f'  wave {wave}: {"PASS" if ok_all else "FAIL"}')
-    gate = any(verdicts.values())
-    print(f'\nPN-7 GATE: {"PASS" if gate else "FAIL"} (at least one wave passes, as PN-5; per wave {verdicts})')
+    gate = bool(verdicts) and all(verdicts.values()) and set(verdicts) == {'doublet', 'chirp'}
+    print(f'\nPN-7 GATE: {"PASS" if gate else "FAIL"} (both waves must pass; per wave {verdicts})')
     return 0 if gate else 1
 
 
