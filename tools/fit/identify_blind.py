@@ -346,7 +346,7 @@ def number(x):
 
 
 def stderr_of(x):
-    return number(x.get('stderr')) if isinstance(x, dict) else None
+    return number(x.get('stderr', x.get('se'))) if isinstance(x, dict) else None
 
 
 def read_estimate(j):
@@ -356,9 +356,10 @@ def read_estimate(j):
     for a in AXES:
         node = root.get(a, {}) if isinstance(root.get(a), dict) else {}
         for q in ('b', 'tau', 'Td', 'tau_plus_Td'):
-            v = number(node.get(q))
+            x = node.get(q, node.get('tau_td') if q == 'tau_plus_Td' else None)  # tau_td: identify.py's name
+            v = number(x)
             if v is not None:
-                est[f'{q}.{a}'] = (v, stderr_of(node.get(q)))
+                est[f'{q}.{a}'] = (v, stderr_of(x))
     for where in (root.get('g'), (root.get('thrust') or {}).get('g'), (root.get('vertical') or {}).get('g'), (root.get('z') or {}).get('g')):
         v = number(where)
         if v is not None:
