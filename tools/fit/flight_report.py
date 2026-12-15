@@ -3,7 +3,7 @@
   python3 -I tools/fit/flight_report.py <log.BIN> --out <folder> [--card marv-card/marv.toml] [--debug]
   python3 -I tools/fit/flight_report.py --self-test
 
-Input: the board's log (.BIN) and the card. Only these records are read: EXC, DMD, IMU, MOT, ESC, BAT, PARM, MSG, RCS. The simulator's own records
+Input: the board's log (.BIN) and the card. Only these records are read: EXC, DMD, IMU, MOT, ESC, BAT, PARM, MSG, RCS (stick; PIDT, NAV or SETP when RCS holds no movement). The simulator's own records
 (ROT, TRU, GND, PIL) are never decoded, even when the file holds them. The folder must lie outside any git repository; the log is copied
 into it when it is not there yet; report.txt, model.json and SHA256SUMS are written there.
 
@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dflog
 import identify
 
-RECORDS = {'EXC', 'DMD', 'IMU', 'MOT', 'ESC', 'BAT', 'PARM', 'MSG', 'RCS'}
+RECORDS = {'EXC', 'DMD', 'IMU', 'MOT', 'ESC', 'BAT', 'PARM', 'MSG', 'RCS', 'PIDT', 'NAV', 'SETP'}
 AXN = {1: 'roll', 2: 'pitch', 3: 'yaw', 4: 'thrust'}
 END_WORDS = {1: 'running at the end of the log', 2: 'completed', 3: 'stick moved', 4: 'tilt over 10 deg', 5: 'motor limit', 6: 'not Angle mode',
              7: 'hands-off or RC', 8: 'battery low', 9: 'attitude invalid', 10: 'demand refused', 11: 'switch off', 12: 'not airborne',
@@ -329,16 +329,51 @@ def separation(res):
 
 # ---------------------------------------------------------------------------------------------------------------- section 6
 
-def find_steps(log):
-    """Pilot stick steps in roll and pitch from RCS, as dicts with the stamps and the arrays' indices. Returns (steps, rejected lines)."""
+ANGLE_MAX_DEG = 30.0  # tuning.rs:101 angle_max_rad = 30 deg: the Angle-mode target at full stick; the sim log shows 30.00 deg per unit stick
+
+
+def _euler(q):
+    w, x, y, z = q
+    return np.degrees(np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))), np.degrees(np.arcsin(np.clip(2 * (w * y - z * x), -1, 1)))
+
+
+def stick_source(log, force=None):
+    """The pilot's roll and pitch stick as (time s, roll, pitch, armed, mode, source text). First choice RCS when it carries any roll or pitch movement.
+    Otherwise the Angle-mode target tilt divided by ANGLE_MAX_DEG, from PIDT (the target the rate loop was given: tilt estimate from NAV + TarX/ATC_ANG_RP_P,
+    which is exact on the simulator's step log and present in every mode) or from SETP (its quaternion; it is all zero in Altitude mode). Pitch sign as the
+    stick: forward stick is a negative pitch target. `force` names one source (tests)."""
+    m = log.get('MOT')
+    mot = (lambda ts: (np.zeros(len(ts), bool), np.zeros(len(ts), int))) if m is None else (
+        lambda ts: (lambda k: (m['Arm'][k] == 1, m['Mode'][k]))(np.clip(np.searchsorted(m['TimeUS'], ts), 0, len(m) - 1)))
     rcs = log.get('RCS')
-    if rcs is None:
-        return [], ['no RCS record: the stick is not logged']
-    t = rcs['TimeUS'].astype(float) * 1e-6
-    if not (np.any(rcs['R'] != 0) or np.any(rcs['P'] != 0)):
-        return [], ['the stick was never moved in roll or pitch (RCS all zero)']
-    sticks = {'roll': rcs['R'].astype(float), 'pitch': rcs['P'].astype(float)}
-    arm = rcs['Arm'] == 1
+    if force in (None, 'RCS') and rcs is not None and (np.any(rcs['R'] != 0) or np.any(rcs['P'] != 0)):
+        ts = rcs['TimeUS']
+        return ts.astype(float) * 1e-6, rcs['R'].astype(float), rcs['P'].astype(float), rcs['Arm'] == 1, mot(ts)[1], 'RCS (the stick as logged)'
+    why = 'RCS holds no roll or pitch movement' if force is None else 'forced'
+    pi, nav = log.get('PIDT'), log.get('NAV')
+    kp = parm_in_force(log.get('PARM'), 'ATC_ANG_RP_P', 0) if pi is not None else None
+    if force in (None, 'PIDT') and pi is not None and nav is not None and kp:
+        k = np.clip(np.searchsorted(nav['TimeUS'], pi['TimeUS']), 0, len(nav) - 1)
+        q = np.stack([nav['Q%d' % i] for i in (1, 2, 3, 4)], 1)[k].astype(float).T
+        roll, pit = _euler(q)
+        r = (roll + np.degrees(pi['TarX']) / kp) / ANGLE_MAX_DEG
+        pt = -(pit + np.degrees(pi['TarY']) / kp) / ANGLE_MAX_DEG
+        ts = pi['TimeUS']
+        return ts.astype(float) * 1e-6, r, pt, *mot(ts), 'PIDT + NAV (%s): tilt estimate + rate target / ATC_ANG_RP_P %.3g, / %.0f deg; in position hold it is the controller\'s target, not the pilot\'s' % (why, kp, ANGLE_MAX_DEG)
+    sp = log.get('SETP')
+    if force in (None, 'SETP') and sp is not None:
+        roll, pit = _euler(np.stack([sp['Q%d' % i] for i in (1, 2, 3, 4)], 1).astype(float).T)
+        ts = sp['TimeUS']
+        return ts.astype(float) * 1e-6, roll / ANGLE_MAX_DEG, -pit / ANGLE_MAX_DEG, *mot(ts), 'SETP (%s): target tilt / %.0f deg (zero in Altitude mode)' % (why, ANGLE_MAX_DEG)
+    return None, None, None, None, None, 'RCS holds no roll or pitch movement and neither PIDT+NAV (with ATC_ANG_RP_P) nor SETP is in the log'
+
+
+def find_steps(log, force=None):
+    """Pilot stick steps in roll and pitch (source: stick_source). Returns (steps, rejected lines, source text)."""
+    t, R, P, arm, mode, src = stick_source(log, force)
+    if t is None:
+        return [], [src], src
+    sticks = {'roll': R, 'pitch': P}
     steps, why = [], []
     for name, x in sticks.items():
         other = sticks['pitch' if name == 'roll' else 'roll']
@@ -370,8 +405,8 @@ def find_steps(log):
             if not arm[win].all():
                 why.append('%s: not armed throughout' % tag)
                 continue
-            steps.append({'axis': name, 'ton': float(ton), 'toff': float(toff), 'amp': float(np.median(x[i0:i1])), 'win': (float(ton - STEP_LEAD_S), float(toff + STEP_TAIL_S))})
-    return steps, why
+            steps.append({'axis': name, 'ton': float(ton), 'toff': float(toff), 'amp': float(np.median(x[i0:i1])), 'win': (float(ton - STEP_LEAD_S), float(toff + STEP_TAIL_S)), 'mode': int(mode[i0])})
+    return steps, why, src
 
 
 def disjoint(steps, rt):
@@ -470,7 +505,7 @@ def analyse(path, card_path):
     missing = [n for n in ('DMD', 'IMU', 'MOT', 'ESC', 'BAT') if n not in log]
     no_exc = 'EXC' not in log
     P.append('FLIGHT REPORT  log %s  (card %s)' % (os.path.basename(path), os.path.basename(card_path)))
-    P.append('Reads EXC, DMD, IMU (instance 0), MOT, ESC, BAT, PARM, MSG, RCS only. No simulator record (ROT, TRU, GND, PIL) is decoded. No location data is read or printed.')
+    P.append('Reads EXC, DMD, IMU (instance 0), MOT, ESC, BAT, PARM, MSG, RCS, and PIDT, NAV, SETP for steps when RCS is empty, only. No simulator record (ROT, TRU, GND, PIL) is decoded. No location data is read or printed.')
 
     # ---- 1
     section(P, '1. LOG CHECK')
@@ -655,7 +690,7 @@ def analyse(path, card_path):
             fse = m['formal_se']
             rate_no = any(w.startswith('ESC updates') for w in sp['why'])
             tag = 'tau_up and tau_dn %s' % ('SEPARATED' if sp['separated'] else 'NOT separated' + (': ' + '; '.join(sp['why']) if sp['why'] else ' (difference under 2 standard errors)'))
-            tcell = ('   n/a (rate too low)  ' + '   n/a             ' + '   n/a ') if rate_no else '%5.1f +- %-5.1f   %5.1f +- %-5.1f   %5.2f' % (
+            tcell = ('   not resolved          ' + 'not resolved      ' + ' n/a ') if rate_no else '%5.1f +- %-5.1f   %5.1f +- %-5.1f   %5.2f' % (
                 1e3 * p['tau_up'], 1e3 * sp['su'], 1e3 * p['tau_dn'], 1e3 * sp['sd'], 1e3 * p['Td'])
             s5.append('  %d      %5.0f   %6.0f  %d      %s      %.3f +- %.3f            %.3f     %.3f     %.3f   %.3f   %.2f         %s' % (
                 m['motor'], m['L0'], m['esc_hz'], c, tcell, p['s'],
@@ -667,7 +702,7 @@ def analyse(path, card_path):
                 1e3 * tu, 1e3 * td, 1e3 * card['tau_up'], 1e3 * card['tau_dn'], np.mean([m['gain_up'] for m in mres]), np.mean([m['gain_dn'] for m in mres]),
                 np.mean([m['r_up'] for m in mres]), np.mean([m['r_dn'] for m in mres])))
         else:
-            s5.append('NO up/down time-constant number is given for the motors whose verdict above names a reason; the gains and r above hold for the static curve only.')
+            s5.append('Time constants NOT RESOLVED for the motors whose verdict above names a reason (no number is given); the gains and r above hold for the static curve only.')
         s5.append('The curve is a quadratic in the level: a bend inside +-D (a knee) is only approximated, and that error is NOT in the +- shown.')
         s5.append('gain up / down = secant slope of the fitted curve over +D / -D from the base level; r = PN-5\'s ratio of d(speed^2) to the card line\'s, so r is the')
         s5.append('motor\'s effective torque and thrust gain relative to what the allocator asks. The model uses one static curve both ways: a gain that differs by direction other')
@@ -757,11 +792,10 @@ def analyse(path, card_path):
     section(P, '6. PREDICTED AGAINST MEASURED ON STICK STEPS THE MODEL WAS NOT FITTED TO')
     if result is None:
         P.append('not produced: no identified model (section 2)')
-    elif 'RCS' not in log:
-        P.append('not produced: no RCS record, the stick is not logged')
-        code = max(code, 1)
     else:
-        steps, why = find_steps(log)
+        steps, why, src = find_steps(log)
+        P.append('stick source: ' + src)
+        model['step_source'] = src
         keep_s, why2 = disjoint(steps, rt)
         for w in why + why2:
             P.append('  not used: ' + w)
@@ -781,7 +815,7 @@ def analyse(path, card_path):
             P.append('Open-loop run of each model from the logged demand (DMD torque of the axis, trim = its mean over the %.1f s before the step) over the step window, from the rate measured just before the step; compared with the gyro (instance 0).' % STEP_LEAD_S)
             P.append('Windows: lead-in %.1f s before the stick rises to %.1f s after it returns. Each is proven clear of every excitation run\'s identify.py window (%.1f s before the first row to %.1f s after the last), skipped runs included; the gap is shown.' % (
                 STEP_LEAD_S, STEP_TAIL_S, identify.PRE_S, identify.POST_S))
-            P.append('  step                         stick   gap to nearest run  | identified: rms dps, var explained | card: rms dps, var explained | card x r: rms dps, var explained | measured peak [dps]')
+            P.append('  step                         stick mode gap to nearest run  | identified: rms dps, var explained | card: rms dps, var explained | card x r: rms dps, var explained | measured peak [dps]')
             for s in keep_s:
                 ax = s['axis']
                 recs = step_checks([s], {'identified': th[ax], 'card': cm[ax], 'cardxr': cr.get(ax)}, sig, gyr, dt)[0]
@@ -794,8 +828,8 @@ def analyse(path, card_path):
                 def cell(k):
                     return '%6.2f, %6.3f' % (mm[k]['rms_dps'], mm[k]['ve']) if k in mm else '      n/a      '
 
-                P.append('  %-6s %6.2f..%6.2f s (%.2f s)  %+.2f   %6s s  | %s | %s | %s | %.1f' % (
-                    ax, s['ton'], s['toff'], s['toff'] - s['ton'], s['amp'], '%.2f' % s['gap_s'] if np.isfinite(s['gap_s']) else 'none', cell('identified'), cell('card'), cell('cardxr'),
+                P.append('  %-6s %6.2f..%6.2f s (%.2f s)  %+.2f m%d %6s s  | %s | %s | %s | %.1f' % (
+                    ax, s['ton'], s['toff'], s['toff'] - s['ton'], s['amp'], s['mode'], '%.2f' % s['gap_s'] if np.isfinite(s['gap_s']) else 'none', cell('identified'), cell('card'), cell('cardxr'),
                     recs['peak_meas_dps']))
             P.append('No pass limit is approved yet for these numbers; they are printed, not judged. Var explained = 1 - sum(err^2)/sum((rate - mean rate)^2) over the window.')
             P.append('The card model is b = 1/J (card), tau = the mean of the card\'s up and down time constants (%.4f s), Td = 0 (the card holds no delay). "card x r" multiplies its b by the mean motor ratio r of section 4.' % cardtau)
@@ -913,7 +947,7 @@ def self_test():
     stick[int(3.0 / dt):int(4.0 / dt)] = 0.5
     log = {'RCS': np.array(list(zip((t * 1e6).astype(np.uint64)[::5], stick[::5], np.zeros(len(stick[::5])), np.zeros(len(stick[::5])), np.zeros(len(stick[::5])),
                                     np.ones(len(stick[::5]), int))), dtype=[('TimeUS', '<u8'), ('R', 'f4'), ('P', 'f4'), ('T', 'f4'), ('Y', 'f4'), ('Arm', 'u1')])}
-    steps, why = find_steps(log)
+    steps, why, _ = find_steps(log)
     ok &= len(steps) == 1
     far = [{'win_us': (int(7.0e6), int(7.9e6))}]
     over = [{'win_us': (int(3.2e6), int(3.9e6))}]
