@@ -1,0 +1,69 @@
+center
+thr 0
+mode alt
+sleep 1
+arm_wait 30
+sleep 2
+thr 0.75
+sleep 8
+thr 0.5
+sleep 5
+thr 0.417
+sleep 1
+mode angle
+sleep 1.5
+status
+exc on
+sleep 1
+radio off
+sleep 3
+status
+radio on
+sleep 1
+mode pos
+sleep 1
+mode angle
+sleep 1.5
+exc off
+sleep 1
+exc on
+sleep 1
+exc off
+sleep 0.5
+status
+thr 0.5
+mode pos
+sleep 4
+status
+thr 0.15
+sleep 34
+thr 0
+sleep 2
+disarm
+sleep 3
+arm_wait 30
+sleep 2
+thr 0.75
+sleep 8
+thr 0.5
+sleep 5
+thr 0.417
+sleep 1
+mode angle
+sleep 1.5
+exc on
+sleep 4
+exc off
+sleep 0.5
+thr 0.5
+mode pos
+sleep 4
+status
+thr 0.15
+sleep 34
+thr 0
+sleep 2
+disarm
+sleep 2
+status
+quit

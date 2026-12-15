@@ -93,7 +93,7 @@ fn demand_card(card: &Card, levels: [u16; 4]) -> ([f64; 3], f64) {
 fn truth_at_rest() -> Truth {
     Truth {
         t_us: 0,
-        position_m: [0.0; 3],
+        position_m: [0.0, 0.0, -1000.0],
         velocity_mps: [0.0; 3],
         attitude_quat: [1.0, 0.0, 0.0, 0.0],
         rates_rads: [0.0; 3],
@@ -114,7 +114,12 @@ fn quiet_imu(s: &Setup) -> ImuModel {
     ImuModel::new("imu1", &profile, &s.env, Rng::new(1, 1)).unwrap_or_else(|e| die(&e))
 }
 
-fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Sample>, f64) {
+struct Packs {
+    at_t0_v: f64,
+    window_mean_v: f64,
+}
+
+fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Sample>, f64, Packs) {
     let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
     let topend = TOPEND.load(std::sync::atomic::Ordering::Relaxed);
     if topend {
@@ -127,6 +132,8 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Samp
         *w = plant.speed_for_rads(level, volts);
     }
     let mut ratio = 1.0;
+    let mut packs = Packs { at_t0_v: f64::NAN, window_mean_v: 0.0 };
+    let mut window_n = 0u32;
     plant.set_rotor_speeds(speeds);
     let mut backend = NativeBackend::new(&s.plant_card, truth_at_rest()).unwrap_or_else(|e| die(&e));
     let mut imu = quiet_imu(s);
@@ -146,6 +153,11 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Samp
         let truth = backend.step(&wrench, TICK_US).clone();
         if truth.t_us == t0_us - t0_us % TICK_US {
             ratio = plant.rotor_speeds_rads()[0] / level_speed(&s.nominal, base[0]);
+            packs.at_t0_v = plant.pack_v().unwrap_or(f64::NAN);
+        }
+        if truth.t_us >= t0_us + WINDOW_FROM_US && truth.t_us <= t0_us + WINDOW_TO_US {
+            packs.window_mean_v += plant.pack_v().unwrap_or(f64::NAN);
+            window_n += 1;
         }
         if truth.t_us.is_multiple_of(IMU_PERIOD_US) {
             let sample = imu.sample(&truth);
@@ -157,7 +169,109 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Samp
             newest = if truth.t_us >= t0_us { step } else { base };
         }
     }
-    (out, ratio)
+    packs.window_mean_v /= f64::from(window_n.max(1));
+    (out, ratio, packs)
+}
+
+fn line_speed(card: &Card, level: f64) -> f64 {
+    let p = &card.propulsion;
+    let (lo, hi) = (need(&p.level_min, "level_min"), need(&p.level_max, "level_max"));
+    let w0 = need(&p.speed_at_level_min, "speed_at_level_min");
+    w0 + (level - lo) / (hi - lo) * (need(&p.max_rotor_speed, "max_rotor_speed") - w0)
+}
+
+fn motor_speed(card: &Card, level: f64, volts_v: f64) -> f64 {
+    let t = TopEnd::default();
+    let w = if level <= t.knee_level_count {
+        line_speed(card, level)
+    } else {
+        let d = level - t.knee_level_count;
+        line_speed(card, t.knee_level_count) + t.slope_meas * d - t.curvature_meas * d * d
+    };
+    w * (volts_v.max(0.0) / t.ref_v).powf(t.volt_exponent_ratio)
+}
+
+fn gain_ratio(card: &Card, nominal: &Card, level: f64, delta: f64, volts_v: f64, volts_after_v: f64) -> f64 {
+    let sq = |x: f64| x * x;
+    (sq(motor_speed(card, level + delta, volts_after_v)) - sq(motor_speed(card, level, volts_v)))
+        / (sq(line_speed(nominal, level + delta)) - sq(line_speed(nominal, level)))
+}
+
+fn list(args: &[String], key: &str) -> Vec<f64> {
+    let text = args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).unwrap_or_else(|| die(&format!("{key} a,b,c,d is required")));
+    text.split(',').map(|x| x.parse::<f64>().unwrap_or_else(|_| die(&format!("{key}: {x} is not a number")))).collect()
+}
+
+fn response(s: &Setup, args: &[String]) {
+    let (base, step, volts) = (list(args, "--base"), list(args, "--step"), list(args, "--volts"));
+    if base.len() != 4 || step.len() != 4 || !(1..=2).contains(&volts.len()) {
+        die("--base and --step need four numbers, --volts one or two (base, after the step)");
+    }
+    let after_v = volts.get(1).copied().unwrap_or(volts[0]);
+    let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
+    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    let mut worst = 0.0f64;
+    for level in (50u16..1400).step_by(7) {
+        let (a, b) = (plant.speed_for_rads(level, Some(volts[0])), motor_speed(&s.plant_card, f64::from(level), volts[0]));
+        worst = worst.max((a - b).abs() / a);
+    }
+    println!("formula_vs_plant_max_rel_diff {worst:.3e}");
+    for i in 0..4 {
+        let up = gain_ratio(&s.plant_card, &s.nominal, base[i], step[i], volts[0], after_v);
+        let dn = gain_ratio(&s.plant_card, &s.nominal, base[i], -step[i], volts[0], after_v);
+        println!("r {i} {up:.9} {dn:.9}");
+    }
+}
+
+fn steps(s: &Setup, args: &[String]) {
+    let base_level = list(args, "--base")[0] as u16;
+    let amount = list(args, "--amount")[0] as i32;
+    TOPEND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let names = ["roll", "pitch", "yaw", "thrust"];
+    let t0_us = SETTLE_US;
+    let window = |x: &Sample| x.t_us >= t0_us + WINDOW_FROM_US && x.t_us <= t0_us + WINDOW_TO_US;
+    let (hold, _, hold_packs) = open_loop(s, [base_level; 4], [base_level; 4], t0_us);
+    println!("base {base_level} amount {amount} hold_v_t0 {:.4} hold_v_window {:.4}", hold_packs.at_t0_v, hold_packs.window_mean_v);
+    let (tq_base, th_base) = demand_card(&s.nominal, [base_level; 4]);
+    for (axis, name) in names.iter().enumerate() {
+        let sign = pattern(&s.nominal, axis);
+        for dir in [1, -1] {
+            let step = if axis < 3 {
+                sign.map(|x| if x > 0 { (i32::from(base_level) + dir * amount) as u16 } else { base_level })
+            } else {
+                [(i32::from(base_level) + dir * amount) as u16; 4]
+            };
+            let (run, _, packs) = open_loop(s, [base_level; 4], step, t0_us);
+            let (tq, th) = demand_card(&s.nominal, step);
+            let measured = if axis < 3 {
+                let pts: Vec<(f64, f64)> = run.iter().zip(&hold).filter(|(x, _)| window(x)).map(|(x, y)| (x.t_us as f64 * 1e-6, x.gyro[axis] - y.gyro[axis])).collect();
+                fit(&pts).0 / (tq[axis] - tq_base[axis])
+            } else {
+                let mean = |v: &[Sample]| {
+                    let w: Vec<f64> = v.iter().filter(|x| window(x)).map(|x| x.accel[2]).collect();
+                    w.iter().sum::<f64>() / w.len() as f64
+                };
+                -(mean(&run) - mean(&hold)) / (th - th_base)
+            };
+            let torque = [tq[0] - tq_base[0], tq[1] - tq_base[1], tq[2] - tq_base[2]];
+            println!(
+                "step {name} {} {measured:.9e} {:.4} {:.4} {:.9e} {:.9e} {:.9e}",
+                if dir > 0 { "up" } else { "down" },
+                packs.at_t0_v,
+                packs.window_mean_v,
+                torque[0],
+                torque[1],
+                torque[2]
+            );
+        }
+        if axis < 3 {
+            let (up, down) = (sign.map(|x| (i32::from(base_level) + x * amount) as u16), sign.map(|x| (i32::from(base_level) - x * amount) as u16));
+            let ((a, _, pa), (b, _, pb)) = (open_loop(s, [base_level; 4], up, t0_us), open_loop(s, [base_level; 4], down, t0_us));
+            let pts: Vec<(f64, f64)> = a.iter().zip(&b).filter(|(x, _)| window(x)).map(|(x, y)| (x.t_us as f64 * 1e-6, x.gyro[axis] - y.gyro[axis])).collect();
+            let delta = demand_card(&s.nominal, up).0[axis] - demand_card(&s.nominal, down).0[axis];
+            println!("bal {name} {:.9e} {:.4} {:.4}", fit(&pts).0 / delta, pa.window_mean_v, pb.window_mean_v);
+        }
+    }
 }
 
 fn fit(points: &[(f64, f64)]) -> (f64, f64) {
@@ -198,7 +312,7 @@ fn pulse(s: &Setup, amount: i32) {
         let (tq_down, th_down) = demand_card(&s.nominal, down);
         for phase in 0..PHASES {
             let t0_us = SETTLE_US + phase * IMU_PERIOD_US;
-            let ((a, ratio), (b, _)) = (open_loop(s, [BASE_LEVEL; 4], up, t0_us), open_loop(s, [BASE_LEVEL; 4], down, t0_us));
+            let ((a, ratio, _), (b, _, _)) = (open_loop(s, [BASE_LEVEL; 4], up, t0_us), open_loop(s, [BASE_LEVEL; 4], down, t0_us));
             let window = |x: &Sample| x.t_us >= t0_us + WINDOW_FROM_US && x.t_us <= t0_us + WINDOW_TO_US;
             if axis < 3 {
                 let pts: Vec<(f64, f64)> =
@@ -293,6 +407,8 @@ fn main() {
             let amount = args.iter().position(|a| a == "--levels").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<i32>().ok()).unwrap_or(1);
             pulse(&s, amount);
         }
+        Some("response") => response(&s, &args),
+        Some("steps") => steps(&s, &args),
         Some("hover") => {
             let num = |key: &str| {
                 args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| die(&format!("{key} <seconds> is required")))
@@ -300,6 +416,6 @@ fn main() {
             let level = args.iter().position(|a| a == "--level").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u16>().ok());
             hover(&s, num("--from-s"), num("--to-s"), level);
         }
-        _ => die("usage: blind_truth pulse|hover --scenario <file> [--point kf,inertia,lag] [--from-s a --to-s b]"),
+        _ => die("usage: blind_truth pulse|hover|response|steps --scenario <file> [--point kf,inertia,lag] [--from-s a --to-s b]"),
     }
 }

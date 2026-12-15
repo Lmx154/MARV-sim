@@ -1,0 +1,70 @@
+# P5-D (PN-7), chirps, second flights (c4..c6): the first three (c1..c3) held one Angle-mode throttle for 19 s, the vehicle sank onto the ground before the thrust run
+# and they are void (validity rule in tools/fit/board_vs_sim.py). Here the vehicle climbs to about 10 m in Altitude mode, and before every flick it is put back in
+# Position mode at throttle 0.5 (holds height and position, as hil/flight1.txt of tuning/p5-f), then Angle mode at the hover trim 0.513 for 1.2 s before the run.
+# One run per axis (EXC_AXIS 5: roll, pitch, yaw, thrust), same wave, scale 1.0, plant --point 0.8,1.25,0.060, stored gains.
+# Fly with: hil/flight.sh --point 0.8,1.25,0.060 --param "EXC_AXIS 5" --param "EXC_WAVE 1" ... ; lands in Position mode at throttle 0.15 for 34 s.
+center
+thr 0
+mode alt
+sleep 1
+arm_wait 30
+sleep 2
+thr 0.75
+sleep 11
+thr 0.5
+sleep 3
+mode pos
+sleep 3
+mode angle
+thr 0.513
+sleep 1.2
+exc on
+sleep 4.0
+exc off
+sleep 0.3
+thr 0.5
+mode pos
+sleep 3
+mode angle
+thr 0.513
+sleep 1.2
+exc on
+sleep 4.0
+exc off
+sleep 0.3
+thr 0.5
+mode pos
+sleep 3
+mode angle
+thr 0.513
+sleep 1.2
+exc on
+sleep 4.0
+exc off
+sleep 0.3
+thr 0.5
+mode pos
+sleep 3
+mode angle
+thr 0.513
+sleep 1.2
+exc on
+sleep 4.0
+exc off
+sleep 0.3
+thr 0.5
+mode pos
+sleep 3
+status
+thr 0.5
+mode pos
+sleep 4
+status
+thr 0.15
+sleep 34
+thr 0
+sleep 2
+disarm
+sleep 2
+status
+quit

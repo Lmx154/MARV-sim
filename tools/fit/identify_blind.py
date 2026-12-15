@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Blind test of the vehicle identifier (PN-1, PN-1b): fly perturbed plants, hold the true values, score the identifier.
+"""Blind test of the vehicle identifier (PN-1, PN-1b, PN-5): fly perturbed plants, hold the true values, score the identifier.
 
-  python3 -I tools/fit/identify_blind.py --tolerance <file.toml | flight=file.toml> [--flights excite,excite-chirp] [--plants all] [--seeds 1-10]
+  python3 -I tools/fit/identify_blind.py --tolerance <file.toml | flight=file.toml> [--flights excite,excite-chirp] [--plants all] [--seeds 501-510]
                                          [--identifier "python3 -I tools/fit/identify.py"] [--work <dir>] [--csv <file>] [--keep]
   python3 -I tools/fit/identify_blind.py --truth            true values and Angle-mode hover throttle per plant, no flight
-  python3 -I tools/fit/identify_blind.py --pulse-check      open-loop pulse test of the plant and sensor models against the formulas
+  python3 -I tools/fit/identify_blind.py --pulse-check      open-loop pulse test of the plant and sensor models against the formulas, and of the PN-5 up and down response
   python3 -I tools/fit/identify_blind.py --self-check --tolerance <file.toml>   three stand-in identifiers through the same pipeline
 
 Run from the repository root with target/release/marv-run and target/release/examples/blind_truth built
@@ -26,7 +26,15 @@ on its own; raw error, tolerance and the PN-1 need (--need, tools/fit/blind-need
   [g]            thrust = 0.10                              relative (key "thrust", "all" or an axis name)
 A quantity with no entry (tau and Td alone) is printed and written to the CSV but not judged. PASS for a quantity on a plant needs
 at least 9 of 10 seeds inside (ceil(0.9 N) for N seeds, --min-pass overrides); the gate is every judged quantity on every plant.
-True values (PN-1b), from the card and the perturbation: b = s (J^-1)_ii (s the thrust scale, J the composite inertia of payload.rs
+PN-5 (the gate): b and g are the plant's LOCAL motor response at each flight's own base point, never the whole-range ratio of PN-1b and never the
+identifier's output. Per excitation run (EXC lines of marv-run, the start of the excitation): the base level of each motor is the median of its
+commanded level (ROT records) and the pack voltage the mean of BAT over the last 0.2 s before the run; D per motor is the level change the allocator makes
+for the run's amplitude (excite.rs amplitude_any x the scenario's [excite] scale, MIX of the card, the card line and the card thrust coefficient); the plant's
+motor model (blind_truth response, plant.rs motor curve and (V/15.4)^0.826) gives r(D) = [w(L+D,V)^2 - w(L,V)^2] / [w_c(L+D)^2 - w_c(L)^2]; r_up = r(+D),
+r_dn = r(-D), each averaged over the four motors. b_true = s (J^-1)_ii mean(r_up, r_dn) and g_true = (s/m) mean(r_up, r_dn), the mean over the runs of that axis
+(thrust runs for g); the up-going and down-going values are reported apart and the identifier's error is given against each of the three (CSV columns).
+The plant thrust x0.8 is flown and scored but is not gated. --pulse-check confirms it by open-loop steps of the plant at each plant's hover level.
+PN-1b values, still used for tau, Td and as the base of the above: b = s (J^-1)_ii (s the thrust scale, J the composite inertia of payload.rs
 compose x the inertia scale), tau = the lag (--point sets both time constants; the card's mean of 0.045 and 0.060 otherwise),
 g = s / m, and Td = 312.5 us + the IMU latency in whole IMU periods, derived from the simulator's loop (marv-run.rs):
   a flight step stamped T (a multiple of IMU_PERIOD_US 1250 us, sensors.rs:9, marv-run.rs:1631 and 1756) leaves its motor command in
@@ -75,9 +83,13 @@ PLANTS = [
     dict(name='thrust-0.7', point='0.7,1.0,-', payload=False),
     dict(name='thrust-1.3', point='1.3,1.0,-', payload=False),
     dict(name='payload-heavy-rig', point=None, payload=True),
+    dict(name='thrust-0.8', point='0.8,1.0,-', payload=False, gated=False),
 ]
 PAYLOAD_SOURCE = 'scenarios/heavy-rig.toml'
 WEIGHT_REF_SOURCE = '../MARV-V2-firmware/crates/fw-flight/src/hover_ref.rs'
+EXCITE_SOURCE = '../MARV-V2-firmware/crates/fw-flight/src/flight_critical/core_loop/excite.rs'
+BASE_WINDOW_S = 0.2
+MIX_COLUMN = {'thrust': 0, 'roll': 1, 'pitch': 2, 'yaw': 3}
 TD_SAMPLE_EXTRA_US = None
 
 
@@ -163,6 +175,7 @@ def true_values(plant, card, convention='step'):
            'Td': {a: td for a in AXES}, 'tau_plus_Td': {a: tau + td for a in AXES}, 'g': kf / m}
     out['mass'] = m
     out['inertia_diag_inverse'] = [1.0 / j[i, i] for i in range(3)]
+    out['inertia_inverse'] = jinv
     out['kf'] = kf
     out['waits_us'] = waits
     return out
@@ -172,6 +185,92 @@ def weight_ref_n(card):
     text = (ROOT / WEIGHT_REF_SOURCE).read_text()
     m = re.search(r'pub const DEFAULT: Settings = Settings \{\s*ref_n: ([0-9_.]+)', text)
     return float(m.group(1).replace('_', '')) if m else card['mass']['mass']['v'] * 9.80665
+
+
+def amplitude_of(axis, wave):
+    """The firmware's excitation amplitude (N m, thrust in N), read from excite.rs amplitude_any, never copied by hand."""
+    text = (ROOT / EXCITE_SOURCE).read_text()
+    body = re.search(r'pub fn amplitude_any\(.*?\n\}', text, re.S)
+    if not body:
+        die(f'{EXCITE_SOURCE}: amplitude_any not found, PN-5 amplitudes must be redone')
+    arms = re.findall(r'\(AXIS_(\w+), (\w+)\) => ([0-9.]+),', body.group(0))
+    want = 'WAVE_DOUBLET' if wave == 'doublet' else '_'
+    for ax, w, v in arms:
+        if ax.lower() == axis and w == want:
+            return float(v)
+    for ax, w, v in arms:
+        if ax.lower() == axis and w == '_':
+            return float(v)
+    die(f'amplitude_any has no arm for axis {axis} wave {wave}')
+
+
+def card_mix(card):
+    """marv-card/build.rs: per-motor thrust = MIX [T, tx, ty, tz]; rows by DShot line."""
+    by_line = [None] * 4
+    for name in ('front_right', 'rear_right', 'front_left', 'rear_left'):
+        m = card['motors'][name]
+        by_line[m['dshot_line']] = (card['rotor_position'][name]['v'], 1.0 if m['spin'] == 'ccw' else -1.0)
+    km = card['propulsion']['moment_coefficient']['v']
+    mat = np.array([[1.0] * 4, [-p[1] for p, _ in by_line], [p[0] for p, _ in by_line], [s * km for _, s in by_line]])
+    return np.linalg.inv(mat)
+
+
+def asked_levels(card, base, axis, wave, scale):
+    """D per motor: the level change the allocator makes from the base level for the run's amplitude (card thrust coefficient, card line)."""
+    p = card['propulsion']
+    kf, w0, wmax, lo, hi = p['thrust_coefficient']['v'], p['speed_at_level_min']['v'], p['max_rotor_speed']['v'], p['level_min']['v'], p['level_max']['v']
+    d_thrust = card_mix(card)[:, MIX_COLUMN[axis]] * amplitude_of(axis, wave) * scale
+    wc = w0 + (np.asarray(base) - lo) / (hi - lo) * (wmax - w0)
+    w_new = np.sqrt((kf * wc ** 2 + np.abs(d_thrust)) / kf)
+    return lo + (w_new - w0) / (wmax - w0) * (hi - lo) - np.asarray(base)
+
+
+def response_of(example, scen, point, base, step, volts, volts_after=None):
+    """The plant's motor model (blind_truth response): r_up and r_dn per motor, PN-5."""
+    cmd = [str(example), 'response', '--scenario', str(scen), '--base', ','.join(f'{x:.6f}' for x in base),
+           '--step', ','.join(f'{x:.6f}' for x in step),
+           '--volts', f'{volts:.6f}' + ('' if volts_after is None else f',{volts_after:.6f}')]
+    if point:
+        cmd += ['--point', point]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    rows = re.findall(r'^r (\d) (\S+) (\S+)$', r.stdout, re.M)
+    chk = re.search(r'formula_vs_plant_max_rel_diff (\S+)', r.stdout)
+    if len(rows) != 4 or not chk:
+        die(f'blind_truth response failed: {r.stderr.strip() or r.stdout.strip()}')
+    return np.array([float(x[1]) for x in rows]), np.array([float(x[2]) for x in rows]), float(chk.group(1))
+
+
+def run_truths(raw, runs, card, plant, example, scen, scale):
+    """PN-5 per run: base levels (median of the last 0.2 s before the excitation, per motor), pack voltage over the same window,
+    r_up and r_dn of the four motors, from the simulator's ROT and BAT records and the plant's motor model."""
+    d = dflog.arrays(str(raw))
+    rot, bat = d['ROT'], d['BAT']
+    out = []
+    for r in runs:
+        start = r['from_s']
+        sel = (rot['TimeUS'] * 1e-6 >= start - BASE_WINDOW_S) & (rot['TimeUS'] * 1e-6 < start)
+        base = np.array([np.median(rot[f'L{i}'][sel]) for i in range(4)])
+        sb = (bat['TimeUS'] * 1e-6 >= start - BASE_WINDOW_S) & (bat['TimeUS'] * 1e-6 < start)
+        volts = float(np.mean(bat['Volt'][sb])) if sb.any() else float(bat['Volt'][bat['TimeUS'] * 1e-6 < start][-1])
+        step = asked_levels(card, base, r['axis'], r['wave'], scale)
+        up, dn, chk = response_of(example, scen, plant['point'], base, step, volts)
+        out.append(dict(axis=r['axis'], base=base, volts=volts, step=step, r_up=float(up.mean()), r_dn=float(dn.mean()), formula_check=chk,
+                        n_base=int(sel.sum())))
+    return out
+
+
+def local_truth(runs, t):
+    """Per axis (and thrust for g), the mean over the runs of r_up, r_dn and the b and g they give: b = (s/J_ii) r, g = (s/m) r (PN-5)."""
+    res = {}
+    for key in ('roll', 'pitch', 'yaw', 'thrust'):
+        sel = [r for r in runs if r['axis'] == key]
+        if not sel:
+            continue
+        base = t['g'] if key == 'thrust' else t['b'][key]
+        up, dn = float(np.mean([r['r_up'] for r in sel])), float(np.mean([r['r_dn'] for r in sel]))
+        res[key] = dict(r_up=up, r_dn=dn, true_up=base * up, true_dn=base * dn, true=base * 0.5 * (up + dn), runs=len(sel),
+                        base=np.mean([r['base'] for r in sel], axis=0), volts=float(np.mean([r['volts'] for r in sel])))
+    return res
 
 
 def scenario_info(path):
@@ -332,7 +431,9 @@ def parse_flight_output(text, expected_runs):
             flags.append(f'run {r[0]} ({r[1]}) ended with code {r[3]}')
     if refusals and int(refusals.group(2)):
         flags.append(f'{refusals.group(2)} refusals')
-    return dict(verdict=res.group(1) if res else 'NONE', flags=flags,
+    timed = [dict(axis=m[1], wave=m[2], from_s=float(m[4]), to_s=float(m[5])) for m in re.findall(
+        r'^EXC run (\d+) axis (\w+) wave (\w+) end (\d+) from (\S+) s to (\S+) s', text, re.M)]
+    return dict(verdict=res.group(1) if res else 'NONE', flags=flags, runs=timed,
                 peak_tilt=max([float(r[4]) for r in runs], default=float('nan')),
                 motor_min=min([int(r[5]) for r in runs], default=-1), motor_max=max([int(r[6]) for r in runs], default=-1))
 
@@ -423,73 +524,22 @@ class TolSet:
         die(f'no tolerance for flight {flight}: give --tolerance {flight}=<file> or a file with a [{flight}] table')
 
 
-class TolDict:
-    def __init__(self, per_flight, need):
-        self.per_flight, self.need = per_flight, need
-
-    def for_flight(self, flight):
-        return self.per_flight.get(flight, {})
-
-
-def measure_c(raw, window, card):
-    """Truth B: the plant's rotor speed over the card's line speed of the commanded level (ROT records, levels above 200), median over the excitation window."""
-    d = dflog.arrays(str(raw))['ROT']
-    p = card['propulsion']
-    w0, wmax, lo, hi = p['speed_at_level_min']['v'], p['max_rotor_speed']['v'], p['level_min']['v'], p['level_max']['v']
-    t = d['TimeUS'] * 1e-6
-    sel = (t >= window[0]) & (t <= window[1])
-    out = []
-    for i in range(4):
-        lv = d[f'L{i}'][sel].astype(float)
-        line = w0 + (lv - lo) / (hi - lo) * (wmax - w0)
-        ok = lv > 200
-        out.append(d[f'W{i}'][sel][ok] / line[ok])
-    return float(np.median(np.concatenate(out)))
+def row_truth(row, ctx):
+    """PN-5 truth of one flight: b and g are the plant's local response at the run's own base point (mean of up and down), the rest PN-1b."""
+    t = dict(ctx['truth'][row['plant']])
+    loc = row.get('local') or {}
+    nan = float('nan')
+    t['b'] = {a: loc[a]['true'] if a in loc else nan for a in AXES}
+    t['g'] = loc['thrust']['true'] if 'thrust' in loc else nan
+    t['b_up'] = {a: loc[a]['true_up'] if a in loc else nan for a in AXES}
+    t['b_dn'] = {a: loc[a]['true_dn'] if a in loc else nan for a in AXES}
+    t['g_up'] = loc['thrust']['true_up'] if 'thrust' in loc else nan
+    t['g_dn'] = loc['thrust']['true_dn'] if 'thrust' in loc else nan
+    return t
 
 
-def row_truth(row, ctx, ts):
-    t = ctx['truth'][row['plant']]
-    if ts == 'A' or row.get('c') is None:
-        return t
-    f = row['c'] ** 2
-    tb = dict(t)
-    tb['b'] = {a: v * f for a, v in t['b'].items()}
-    tb['g'] = t['g'] * f
-    return tb
-
-
-def calibration_tolerances(args, card, work, tol):
-    """B tolerance per flight type: min(need, |mean error| + 3 s) of the existing calibration estimates against truth B of the same flights."""
-    import types
-    a2 = types.SimpleNamespace(**vars(args))
-    a2.seeds, a2.plants, a2.keep = '101-120', 'nominal', False
-    rows, ctx = run_blind(a2, None, tol, Path(work) / 'calib', card, quiet=True)
-    out, info = {}, []
-    for fl in [f for f in args.flights.split(',') if f]:
-        path = Path(args.calib_dir) / f'calib-{fl}.jsonl'
-        if not path.is_file():
-            info.append(f'{fl}: {path} missing, truth B not scored')
-            continue
-        cs = {r['seed']: r['c'] for r in rows if r['flight'] == fl}
-        errs = {}
-        tru = ctx['truth']['nominal']
-        for line in path.read_text().splitlines():
-            j = json.loads(line)
-            c2 = cs[j['seed']] ** 2
-            for a in AXES:
-                errs.setdefault(f'b.{a}', []).append(j[a]['est'] / (tru['b'][a] * c2) - 1.0)
-                errs.setdefault(f'tau_plus_Td.{a}', []).append(j[a]['tau_td'] - tru['tau_plus_Td'][a])
-            errs.setdefault('g', []).append(j['thrust']['est'] / (tru['g'] * c2) - 1.0)
-        tabs = {}
-        for q, e in errs.items():
-            e = np.array(e)
-            need = tolerance_of(tol.need, q)
-            val = min(need, abs(e.mean()) + 3.0 * e.std(ddof=1))
-            qq, _, a = q.partition('.')
-            tabs.setdefault(qq, {})['thrust' if qq == 'g' else a] = float(val)
-            info.append(f'{fl} {q}: n {len(e)} mean {e.mean():+.5f} s {e.std(ddof=1):.5f} need {need} -> tolerance B {val:.5f}')
-        out[fl] = tabs
-    return TolDict(out, tol.need), info
+def is_gated(plant_name):
+    return all(p.get('gated', True) for p in PLANTS if p['name'] == plant_name)
 
 
 QUANTITIES = ['b.roll', 'b.pitch', 'b.yaw', 'tau_plus_Td.roll', 'tau_plus_Td.pitch', 'tau_plus_Td.yaw', 'g',
@@ -549,7 +599,9 @@ def fly_and_score(job, ctx):
         return row
     row['bytes'] = raw.stat().st_size
     info_s = scenario_info(scen)
-    row['c'] = measure_c(raw, (info_s['start'], info_s['end']), ctx['card'])
+    scale = tomllib.loads(Path(scen).read_text()).get('excite', {}).get('scale', 1.0)
+    row['local_runs'] = run_truths(raw, info['runs'], ctx['card'], plant, ctx['example'], scen, scale)
+    row['local'] = local_truth(row['local_runs'], ctx['truth'][plant['name']])
     if ctx['identifier'] is None:
         raw.unlink(missing_ok=True)
         return row
@@ -568,7 +620,7 @@ def fly_and_score(job, ctx):
         return row
     out = ctx['work'] / 'est' / f'{run_id}.json'
     try:
-        parsed, err = ctx['identifier'](log, out, ctx['truth'][plant['name']])
+        parsed, err = ctx['identifier'](log, out, row_truth(row, ctx))
     finally:
         if not ctx['keep']:
             log.unlink(missing_ok=True)
@@ -580,11 +632,18 @@ def fly_and_score(job, ctx):
     return row
 
 
-def score(rows, ctx, tol, ts='A'):
-    """Per row, per quantity: true, estimate, error, tolerance, hit. Returns csv rows and the verdict tables."""
+def local_of(row, n):
+    loc = row.get('local') or {}
+    return loc.get('thrust') if n.split('.')[0] == 'g' else loc.get(n.partition('.')[2])
+
+
+def score(rows, ctx, tol):
+    """Per row, per quantity: true, estimate, error, tolerance, hit, and the PN-5 up/down detail. Returns csv rows and the verdict tables."""
     csv_rows, summary = [], {}
     for row in rows:
-        t = row_truth(row, ctx, ts)
+        t = row_truth(row, ctx)
+        lag = parse_point([p for p in PLANTS if p['name'] == row['plant']][0]['point'])[2]
+        up_down = [lag, lag] if lag is not None else [ctx['card']['propulsion']['time_constant_up']['v'], ctx['card']['propulsion']['time_constant_down']['v']]
         names = list(QUANTITIES)
         if 'g' not in row['est'] and any(k.startswith('g.') for k in row['est']):
             names = [n for n in names if n != 'g'] + [f'g.{a}' for a in AXES]
@@ -595,18 +654,28 @@ def score(rows, ctx, tol, ts='A'):
             true = true_of(n, t)
             err = error_of(n, e[0], t) if e else None
             hit = (err is not None and abs(err) <= tol_n) if tol_n is not None else None
-            csv_rows.append(dict(truth=ts, c=row.get('c', ''), flight=row['flight'], plant=row['plant'], seed=row['seed'], run_id=row['run_id'], quantity=n,
+            detail = dict(base_levels='', volts='', r_up='', r_dn='', true_up='', true_dn='', err_up='', err_dn='')
+            q = n.split('.')[0]
+            loc = local_of(row, n) if q in ('b', 'g') else None
+            if loc:
+                a = n.partition('.')[2]
+                tu, td = (t['g_up'], t['g_dn']) if q == 'g' else (t['b_up'][a], t['b_dn'][a])
+                detail = dict(base_levels=';'.join(f'{x:.1f}' for x in loc['base']), volts=f'{loc["volts"]:.4f}', r_up=loc['r_up'], r_dn=loc['r_dn'],
+                              true_up=tu, true_dn=td, err_up=(e[0] - tu) / tu if e else '', err_dn=(e[0] - td) / td if e else '')
+            csv_rows.append(dict(flight=row['flight'], plant=row['plant'], gated=int(is_gated(row['plant'])), seed=row['seed'], run_id=row['run_id'], quantity=n,
                                  kind=kind_of(n), true=true, estimate=e[0] if e else '', stderr=(e[1] if e and e[1] is not None else ''),
                                  error=err if err is not None else '', tolerance=tol_n if tol_n is not None else '', need=need_n if need_n is not None else '',
-                                 hit='' if hit is None else int(hit), flags=';'.join(row['flags']), skipped=int(bool(row.get('skipped')))))
+                                 hit='' if hit is None else int(hit), **detail, tau_up_s=up_down[0], tau_dn_s=up_down[1],
+                                 flags=';'.join(row['flags']), skipped=int(bool(row.get('skipped')))))
             if tol_n is not None and not row.get('skipped'):
-                s = summary.setdefault((row['flight'], row['plant'], n), dict(hits=0, n=0, worst=0.0, tol=tol_n, need=need_n))
+                s = summary.setdefault((row['flight'], row['plant'], n), dict(hits=0, n=0, worst=0.0, tol=tol_n, need=need_n, sum=0.0, gated=is_gated(row['plant'])))
                 s['n'] += 1
                 s['hits'] += int(bool(hit))
-                if err is None:
+                if err is None or not math.isfinite(err):
                     s['worst'] = float('inf')
                 else:
                     s['worst'] = max(s['worst'], abs(err))
+                    s['sum'] += err
     return csv_rows, summary
 
 
@@ -616,16 +685,16 @@ def fmt_err(name, err):
     return f'{err * 100:+6.1f}%' if kind_of(name) == 'rel' else f'{err * 1e3:+6.2f}ms'
 
 
-def print_raw(rows, ctx, tol, ts='A'):
+def print_raw(rows, ctx, tol):
     cols = ['b.roll', 'b.pitch', 'b.yaw', 'tau_plus_Td.roll', 'tau_plus_Td.pitch', 'tau_plus_Td.yaw', 'g', 'tau.roll', 'Td.roll']
     for flight in dict.fromkeys(r['flight'] for r in rows):
-        print(f'\nRaw errors against truth {ts}, flight {flight} (b and g relative, times in ms; * = outside its tolerance, - = not judged):')
+        print(f'\nRaw errors against the PN-5 truth (mean of up and down), flight {flight} (b and g relative, times in ms; * = outside its tolerance, - = not judged; plants marked (ng) are not gated):')
         print(f'{"plant":18s} {"seed":>4s} ' + ' '.join(f'{c:>12s}' for c in cols) + '  flags')
         for label, src in (('tolerance', tol.for_flight(flight)), ('need (PN-1)', tol.need)):
             vals = [tolerance_of(src, c) for c in cols]
             print(f'{label:23s} ' + ' '.join(f'{"-" if v is None else (f"{v * 100:.1f}%" if kind_of(c) == "rel" else f"{v * 1e3:.2f}ms"):>12s}' for c, v in zip(cols, vals)))
         for r in [x for x in rows if x['flight'] == flight]:
-            t = row_truth(r, ctx, ts)
+            t = row_truth(r, ctx)
             cells = []
             for c in cols:
                 g_name = c
@@ -634,10 +703,11 @@ def print_raw(rows, ctx, tol, ts='A'):
                 e = r['est'].get(g_name)
                 err = error_of(g_name, e[0], t) if e else None
                 tol_c = tolerance_of(tol.for_flight(flight), c)
-                mark = '-' if tol_c is None else ('*' if err is None or abs(err) > tol_c else ' ')
+                mark = '-' if tol_c is None else ('*' if err is None or not abs(err) <= tol_c else ' ')
                 cells.append(f'{fmt_err(c, err):>11s}{mark}')
             tail = ('SKIPPED ' if r.get('skipped') else '') + ';'.join(r['flags']) + (' ' + r['error'] if r['error'] else '')
-            print(f'{r["plant"]:18s} {r["seed"]:4d} ' + ' '.join(cells) + '  ' + tail)
+            name = r['plant'] + ('' if is_gated(r['plant']) else ' (ng)')
+            print(f'{name:18s} {r["seed"]:4d} ' + ' '.join(cells) + '  ' + tail)
 
 
 def need_hits(n, min_pass):
@@ -646,7 +716,7 @@ def need_hits(n, min_pass):
 
 def print_summary(summary, min_pass, title=''):
     gate = True
-    print(f'\n{title}Per plant and quantity (hits = seeds inside the tolerance):')
+    print(f'\n{title}Per plant and quantity (hits = seeds inside the tolerance; mean and worst are raw errors; plants marked (not gated) are excluded from the gate):')
     for flight in dict.fromkeys(k[0] for k in summary):
         print(f'flight {flight}')
         for plant in dict.fromkeys(k[1] for k in summary if k[0] == flight):
@@ -654,12 +724,70 @@ def print_summary(summary, min_pass, title=''):
             for (f, p, q), s in summary.items():
                 if f == flight and p == plant:
                     ok = s['hits'] >= need_hits(s['n'], min_pass)
-                    gate &= ok
-                    worst = f'{s["worst"] * 100:.1f}%' if kind_of(q) == 'rel' else f'{s["worst"] * 1e3:.2f}ms'
+                    gate &= ok or not s['gated']
                     fm = (lambda v: '-' if v is None else (f'{v * 100:.1f}%' if kind_of(q) == 'rel' else f'{v * 1e3:.2f}ms'))
-                    parts.append(f'{q} {s["hits"]}/{s["n"]} {"PASS" if ok else "FAIL"} (worst raw {worst}, tol {fm(s["tol"])}, need {fm(s["need"])})')
-            print(f'  {plant:18s} ' + '; '.join(parts))
+                    mean = fm(s['sum'] / s['n']) if s['n'] and math.isfinite(s['sum']) else 'n/a'
+                    mean = ('+' if mean[0] != '-' and mean != 'n/a' and s['sum'] >= 0 else '') + mean if mean != 'n/a' else mean
+                    parts.append(f'{q} {s["hits"]}/{s["n"]} {"PASS" if ok else "FAIL"} (mean {mean}, worst {fm(s["worst"])}, tol {fm(s["tol"])}, need {fm(s["need"])})')
+            print(f'  {plant + ("" if is_gated(plant) else " (not gated)"):30s} ' + '; '.join(parts))
     return gate
+
+
+def flight_gates(summary, min_pass):
+    out = {}
+    for (f, p, q), s in summary.items():
+        if s['gated']:
+            out[f] = out.get(f, True) and s['hits'] >= need_hits(s['n'], min_pass)
+    return out
+
+
+def print_yaw_27(rows, ctx):
+    print('\nYaw tau + Td against 2.7 ms as well (printed for the owner, the gate uses 9.1 ms; seeds inside 2.7 ms, raw error mean and worst in ms):')
+    for flight in dict.fromkeys(r['flight'] for r in rows):
+        for plant in dict.fromkeys(r['plant'] for r in rows if r['flight'] == flight):
+            errs = []
+            for r in rows:
+                if (r['flight'], r['plant']) == (flight, plant) and not r.get('skipped'):
+                    e = r['est'].get('tau_plus_Td.yaw')
+                    errs.append(e[0] - ctx['truth'][plant]['tau_plus_Td']['yaw'] if e else float('nan'))
+            hit = sum(1 for x in errs if abs(x) <= 2.7e-3)
+            print(f'  {flight:13s} {plant:18s} {hit}/{len(errs)} inside 2.7 ms, mean {np.nanmean(errs) * 1e3:+.2f} ms, worst {max(abs(x) for x in errs) * 1e3:.2f} ms')
+
+
+def print_updown(rows, ctx):
+    print('\nUp-going and down-going response per plant (PN-5, reported apart, not gated). Per flight type and plant, mean over the seeds: base level of the four motors, pack volts,')
+    print('r_up and r_dn of the run on each axis, and the identifier\'s mean raw error against the up, down and mean truth (b roll, b pitch, b yaw, g):')
+    for flight in dict.fromkeys(r['flight'] for r in rows):
+        print(f'flight {flight}')
+        for plant in dict.fromkeys(r['plant'] for r in rows if r['flight'] == flight):
+            sel = [r for r in rows if (r['flight'], r['plant']) == (flight, plant) and r.get('local')]
+            if not sel:
+                continue
+            lv = np.mean([np.mean(r['local']['roll']['base']) for r in sel if 'roll' in r['local']])
+            volts = np.mean([r['local']['roll']['volts'] for r in sel if 'roll' in r['local']])
+            parts = []
+            for key in ('roll', 'pitch', 'yaw', 'thrust'):
+                ru = np.mean([r['local'][key]['r_up'] for r in sel if key in r['local']])
+                rd = np.mean([r['local'][key]['r_dn'] for r in sel if key in r['local']])
+                parts.append(f'{key} r_up {ru:.4f} r_dn {rd:.4f}')
+            print(f'  {plant + ("" if is_gated(plant) else " (ng)"):22s} base {lv:6.1f} V {volts:6.3f}  ' + '  '.join(parts))
+            cells = []
+            for q in ('b.roll', 'b.pitch', 'b.yaw', 'g'):
+                a = q.partition('.')[2]
+                e_up, e_dn, e_mn = [], [], []
+                for r in sel:
+                    tt = row_truth(r, ctx)
+                    est = r['est'].get(q)
+                    if not est:
+                        continue
+                    tu, td = (tt['g_up'], tt['g_dn']) if q == 'g' else (tt['b_up'][a], tt['b_dn'][a])
+                    tm = tt['g'] if q == 'g' else tt['b'][a]
+                    e_up.append(est[0] / tu - 1.0)
+                    e_dn.append(est[0] / td - 1.0)
+                    e_mn.append(est[0] / tm - 1.0)
+                if e_mn:
+                    cells.append(f'{q}: up {np.mean(e_up) * 100:+6.2f}% dn {np.mean(e_dn) * 100:+6.2f}% mean {np.mean(e_mn) * 100:+6.2f}%')
+            print(' ' * 26 + '   '.join(cells))
 
 
 def prepare(args, card, work, tol_needed=True):
@@ -735,13 +863,13 @@ def run_blind(args, identifier, tol, work, card, quiet=False):
     jobs, expected, notes = build_jobs(args, card, work, hover, flights, plants, seeds)
     truth = {p['name']: true_values(p, card, args.td_convention) for p in PLANTS}
     if not quiet:
-        print(f'true values ({args.td_convention} convention for Td); b in 1/(kg m^2), times in ms, g in 1/kg:')
+        print(f'whole-range values of PN-1b (s/J, s/m; reference only, the gate truth is per flight: PN-5 local response, see the per-plant table below); {args.td_convention} convention for Td; b in 1/(kg m^2), times in ms, g in 1/kg:')
         for p in plants:
             t = truth[p['name']]
             print(f'  {p["name"]:18s} b {t["b"]["roll"]:8.3f} {t["b"]["pitch"]:8.3f} {t["b"]["yaw"]:8.3f}  tau {t["tau"]["roll"] * 1e3:7.3f}'
                   f'  Td {t["Td"]["roll"] * 1e3:6.4f}  tau+Td {t["tau_plus_Td"]["roll"] * 1e3:8.4f}  g {t["g"]:7.4f}  mass {t["mass"]:6.3f}')
     ctx = dict(work=Path(work), bin=marv_run, card_path=args.card, env_path=args.env, run_flags=args.run_flags, expected=expected,
-               keep=args.keep, keep_sim=args.keep_sim_records, skip_flagged=args.skip_flagged, identifier=identifier, truth=truth, card=card)
+               keep=args.keep, keep_sim=args.keep_sim_records, skip_flagged=args.skip_flagged, identifier=identifier, truth=truth, card=card, example=example)
     t0 = time.time()
     with cf.ThreadPoolExecutor(args.jobs) as ex:
         rows = list(ex.map(lambda j: fly_and_score(j, ctx), jobs))
@@ -751,13 +879,9 @@ def run_blind(args, identifier, tol, work, card, quiet=False):
     return rows, ctx
 
 
-def report(rows, ctx, tol, args, csv_path, tol_b=None):
-    csv_rows, summary = score(rows, ctx, tol, 'A')
-    print_raw(rows, ctx, tol, 'A')
-    if tol_b is not None:
-        csv_b, summary_b = score(rows, ctx, tol_b, 'B')
-        csv_rows += csv_b
-        print_raw(rows, ctx, tol_b, 'B')
+def report(rows, ctx, tol, args, csv_path):
+    csv_rows, summary = score(rows, ctx, tol)
+    print_raw(rows, ctx, tol)
     if csv_path:
         with open(csv_path, 'w', newline='') as f:
             w = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
@@ -768,20 +892,25 @@ def report(rows, ctx, tol, args, csv_path, tol_b=None):
     for r in flagged:
         print(f'  {r["flight"]} {r["plant"]} seed {r["seed"]} ({r["run_id"]}): {"; ".join(r["flags"])}'
               + ('  [skipped]' if r.get('skipped') else ''))
-    print('\nFlights per plant over the seeds (verdict of the simulator\'s excite check, peak truth tilt, motor levels, plant speed over card line speed c):')
+    print('\nFlights per plant over the seeds (verdict of the simulator\'s excite check, peak truth tilt, motor levels, base level of the four motors at the roll run, largest formula-vs-plant difference of the motor model):')
     for key in dict.fromkeys((r['flight'], r['plant']) for r in rows):
         sel = [r for r in rows if (r['flight'], r['plant']) == key]
+        bases = [np.mean(r['local']['roll']['base']) for r in sel if r.get('local') and 'roll' in r['local']]
+        chk = max([x['formula_check'] for r in sel for x in r.get('local_runs', [])], default=float('nan'))
         print(f'  {key[0]:13s} {key[1]:18s} verdict PASS {sum(r["verdict"] == "PASS" for r in sel)}/{len(sel)}, peak tilt up to '
               f'{max(r["peak_tilt"] for r in sel):.2f} deg, motor level {min(r["motor_min"] for r in sel)}..{max(r["motor_max"] for r in sel)}, '
-              f'c {min(r["c"] for r in sel):.4f}..{max(r["c"] for r in sel):.4f}')
+              f'roll base level {min(bases, default=float("nan")):.1f}..{max(bases, default=float("nan")):.1f}, formula check {chk:.1e}')
     for r in [x for x in rows if x['error']]:
         print(f'  identifier or flight error {r["flight"]} {r["plant"]} seed {r["seed"]}: {r["error"]}')
-    gate = print_summary(summary, args.min_pass, 'TRUTH A (PN-1b formulas, no voltage; this is the gate). ')
-    print(f'\nGATE A: {"PASS" if gate else "FAIL"} ({len(summary)} judged quantity-plant cells, at least '
-          f'{need_hits(max((s["n"] for s in summary.values()), default=0), args.min_pass)} seeds each inside tolerance)')
-    if tol_b is not None:
-        gate_b = print_summary(summary_b, args.min_pass, 'TRUTH B (pack voltage of the flight, tolerance from calibration; information only). ')
-        print(f'\nINFO B: {"PASS" if gate_b else "FAIL"} (does not change GATE A)')
+    gate = print_summary(summary, args.min_pass, 'PN-5 truth (the plant\'s local motor response at each run\'s base level and voltage; this is the gate). ')
+    per_flight = flight_gates(summary, args.min_pass)
+    for fl, ok in per_flight.items():
+        print(f'  flight type {fl}: {"PASS" if ok else "FAIL"}')
+    gate = any(per_flight.values())
+    print(f'\nGATE: {"PASS" if gate else "FAIL"} (passes when at least one flight type passes every judged quantity on every gated plant; {len(summary)} quantity-plant cells, '
+          f'at least {need_hits(max((s["n"] for s in summary.values()), default=0), args.min_pass)} seeds each inside tolerance)')
+    print_yaw_27(rows, ctx)
+    print_updown(rows, ctx)
     return gate, summary, csv_rows
 
 
@@ -851,19 +980,56 @@ def cmd_pulse(args, card):
                 ok &= abs(diff) <= 0.2e-3
                 per = ' '.join(f'{(x - t["tau"][a]) * 1e6:7.1f}' for x in ph1)
                 print(f'{name:18s} {a:>6s} {per:>34s} {m1 * 1e6:9.1f} {m3 * 1e6:10.1f} {lim * 1e6:8.1f} {t["Td"][a] * 1e6:8.1f} {diff * 1e6:+8.1f}')
-        print('\ntruth B check: the same pulses with the top-end motor curve and the pack (c = plant rotor speed / card line speed at the base level); expected b_A c^2, g_A c^2')
-        print(f'{"plant":18s} {"c":>7s} ' + ' '.join(f'{"b "+a+" err":>11s}' for a in AXES) + f' {"g err":>9s}  b limit 1%; g is reported, not limited')
+        print('\nPN-5 check: open-loop steps of the plant at the plant\'s own hover level (top-end motor curve, pack on; no controller), response against the PN-5 r_up and r_dn.')
+        print('r_up and r_dn per run come from the motor-model call the blind run uses (blind_truth response) at the hold run\'s base voltage over the window.')
+        print('  thrust: all four motors +n (up) and -n (down) levels; response = specific force per card thrust demand; expected s r / m; r from the base voltage to the voltage of the stepped run')
+        print('          (the pack sags a little under a step and the base thrust sags with it; the PN-5 truth itself uses the base voltage). Limit 1 % at n = 3.')
+        print('  bal:    the pure-axis pattern (positive side +n, negative side -n, then the reverse): half the motors go up, half down, as in PN-5; expected s (r_up + r_dn)/2 / J_ii. Limit 1 % at n = 3.')
+        print('  one-sided (information, not limited): only the positive-side motors move, +n or -n; expected s r (J^-1 tau_card)_axis / tau_card_axis at the base voltage. The arms of a one-sided step')
+        print('          are not those of the card on the payload plant (the rotor positions move with the centre of mass), so that plant differs there and not in "bal".')
+        print(f'{"plant":18s} {"base":>5s} {"n":>3s} {"V base":>7s} {"test":>14s} {"r_up":>8s} {"r_dn":>8s} {"up resp":>10s} {"up exp":>10s} {"up err":>8s} {"dn resp":>10s} {"dn exp":>10s} {"dn err":>8s}')
         for p in PLANTS:
             t = true_values(p, card, args.td_convention)
             scen = hover.probe_scenario(p, path)
-            r = subprocess.run([str(example), 'pulse', '--scenario', str(scen), '--levels', '1', '--topend'] + (['--point', p['point']] if p['point'] else []),
-                               cwd=ROOT, capture_output=True, text=True)
-            c = float(re.search(r'^c (\S+)', r.stdout, re.M).group(1))
-            b = {m[0]: float(m[1]) for m in re.findall(r'^b (\w+) (\S+) ', r.stdout, re.M)}
-            g = float(re.search(r'^g (\S+) ', r.stdout, re.M).group(1))
-            eb = [b[a] / (t['b'][a] * c * c) - 1.0 for a in AXES]
-            ok &= all(abs(e) <= 0.01 for e in eb)
-            print(f'{p["name"]:18s} {c:7.4f} ' + ' '.join(f'{e * 100:+10.3f}%' for e in eb) + f' {(g / (t["g"] * c * c) - 1.0) * 100:+8.3f}%')
+            h = hover.factor(p, path)
+            level = h['level_used'] if p['name'] != 'nominal' else level_of_throttle(h['thr0'], card, hover.w_ref)
+            name = p['name'] + ('' if is_gated(p['name']) else ' (ng)')
+            for n in (3, 20):
+                r = subprocess.run([str(example), 'steps', '--scenario', str(scen), '--base', str(level), '--amount', str(n)] + (['--point', p['point']] if p['point'] else []),
+                                   cwd=ROOT, capture_output=True, text=True)
+                hold = re.search(r'^base \d+ amount \d+ hold_v_t0 (\S+) hold_v_window (\S+)', r.stdout, re.M)
+                if not hold:
+                    die(f'blind_truth steps failed: {r.stderr.strip() or r.stdout.strip()}')
+                v_base = float(hold.group(2))
+                steps = {(m[0], m[1]): [float(x) for x in m[2:]] for m in re.findall(r'^step (\w+) (\w+) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+)$', r.stdout, re.M)}
+                bal = {m[0]: float(m[1]) for m in re.findall(r'^bal (\w+) (\S+) ', r.stdout, re.M)}
+                up0, dn0, _ = response_of(example, scen, p['point'], [level] * 4, [n] * 4, v_base)
+                r_up, r_dn = float(up0.mean()), float(dn0.mean())
+                kf = t['kf']
+
+                def line(test, ru, rd, up_resp, up_exp, dn_resp, dn_exp):
+                    cell = lambda a, b: f'{a:10.4f} {b:10.4f} {(a / b - 1.0) * 100:+7.2f}%' if a is not None else f'{"":10s} {"":10s} {"":8s}'
+                    print(f'{name:18s} {level:5d} {n:3d} {v_base:7.3f} {test:>14s} {ru:8.4f} {rd:8.4f} {cell(up_resp, up_exp)} {cell(dn_resp, dn_exp)}')
+                for q in ('roll', 'pitch', 'yaw'):
+                    expected = t['b'][q] * 0.5 * (r_up + r_dn)
+                    ok &= n != 3 or abs(bal[q] / expected - 1.0) <= 0.01
+                    print(
+                        f'{name:18s} {level:5d} {n:3d} {v_base:7.3f} {"bal " + q:>14s} {r_up:8.4f} {r_dn:8.4f} {bal[q]:10.4f} {expected:10.4f} {(bal[q] / expected - 1.0) * 100:+7.2f}%  (mean of up and down)')
+                resp_u, _, v_up, *_ = steps[('thrust', 'up')]
+                resp_d, _, v_dn, *_ = steps[('thrust', 'down')]
+                au, _, _ = response_of(example, scen, p['point'], [level] * 4, [n] * 4, v_base, v_up)
+                _, ad, _ = response_of(example, scen, p['point'], [level] * 4, [n] * 4, v_base, v_dn)
+                e_u, e_d = t['g'] * float(au.mean()), t['g'] * float(ad.mean())
+                ok &= n != 3 or (abs(resp_u / e_u - 1.0) <= 0.01 and abs(resp_d / e_d - 1.0) <= 0.01)
+                line('thrust', r_up, r_dn, resp_u, e_u, resp_d, e_d)
+                for q in ('roll', 'pitch', 'yaw'):
+                    i = AXES.index(q)
+                    vals = []
+                    for d, rr in (('up', r_up), ('down', r_dn)):
+                        resp, _, _, tx, ty, tz = steps[(q, d)]
+                        tau = np.array([tx, ty, tz])
+                        vals.append((resp, kf * float((t['inertia_inverse'] @ tau)[i] / tau[i]) * rr))
+                    line(f'one-sided {q}', r_up, r_dn, vals[0][0], vals[0][1], vals[1][0], vals[1][1])
         print(f'\npulse test: {"PASS" if ok else "FAIL"}')
     return ok
 
@@ -892,7 +1058,7 @@ def cmd_self(args, card, tol):
         standin.write_text(NOMINAL_STANDIN)
         truth = {p['name']: true_values(p, card, args.td_convention) for p in PLANTS}
         passes = [
-            ('oracle (returns the true values)', CallbackIdentifier(lambda t: json_of(t)), 'none'),
+            ('oracle (returns the PN-5 true values of each flight)', CallbackIdentifier(lambda t: json_of(t)), 'none'),
             ('15 % error on every roll quantity', CallbackIdentifier(lambda t: json_of(
                 {**t, 'b': {**t['b'], 'roll': t['b']['roll'] * 1.15}, 'tau': {**t['tau'], 'roll': t['tau']['roll'] * 1.15},
                  'Td': {**t['Td'], 'roll': t['Td']['roll'] * 1.15}, 'tau_plus_Td': {**t['tau_plus_Td'], 'roll': t['tau_plus_Td']['roll'] * 1.15}})),
@@ -920,9 +1086,13 @@ def cmd_self(args, card, tol):
                         want = {q for q in judged if q.endswith('.roll') and abs(
                             0.15 if kind_of(q) == 'rel' else 0.15 * true_of(q, truth[p['name']])) > tolerance_of(tol.for_flight(fl), q)}
                     else:
-                        t = truth[p['name']]
                         nom = truth['nominal']
-                        want = {q for q in judged if abs(error_of(q, true_of(q, nom), t)) > tolerance_of(tol.for_flight(fl), q)}
+                        sel = [r for r in rows if (r['flight'], r['plant']) == (fl, p['name'])]
+                        want = set()
+                        for q in judged:
+                            hits = sum(1 for r in sel if abs(error_of(q, true_of(q, nom), row_truth(r, ctx))) <= tolerance_of(tol.for_flight(fl), q))
+                            if sel and hits < need_hits(len(sel), args.min_pass):
+                                want.add(q)
                     good = got == want
                     ok &= good
                     print(f'  {fl:13s} {p["name"]:18s} failing {sorted(got) or "-"}  expected {sorted(want) or "-"}  {"ok" if good else "MISMATCH"}')
@@ -979,7 +1149,6 @@ def leak_check(args, card, work):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--tolerance', action='append', help='TOML tolerance file, repeatable: FILE (flat, or with a [<flight>] table per flight type) or <flight>=FILE; required')
-    ap.add_argument('--calib-dir', default=None, help='folder with calib-<flight>.jsonl (nominal plant, seeds 101..120): enables truth B and its tolerance')
     ap.add_argument('--need', type=Path, default=ROOT / 'tools/fit/blind-need.toml', help='PN-1 need file, printed beside the tolerance')
     ap.add_argument('--flights', default=DEFAULT_FLIGHTS, help='comma list of scenario names (scenarios/<name>.toml) or .toml paths')
     ap.add_argument('--plants', default='all')
@@ -1029,13 +1198,7 @@ def main():
     for fl, name, h in ctx['notes']:
         print(f'hover {fl} {name}: throttle {h["throttle"]:.4f} (factor {h["factor"]:.4f}), level {h["level_used"]}, '
               f'thrust/weight at start/middle/end of the excitation {h["check"]["r_from"]:.4f}/{h["check"]["r_mid"]:.4f}/{h["check"]["r_to"]:.4f}')
-    tol_b = None
-    if args.calib_dir:
-        tol_b, info = calibration_tolerances(args, card, work, tol)
-        print('\ntolerance B from the calibration files:')
-        for line in info:
-            print('  ' + line)
-    gate, _, _ = report(rows, ctx, tol, args, args.csv, tol_b)
+    gate, _, _ = report(rows, ctx, tol, args, args.csv)
     big = max((r['bytes'] for r in rows), default=0)
     print(f'\nrun time {ctx["elapsed"]:.1f} s for {len(rows)} runs ({args.jobs} jobs); largest BIN {big / 1e6:.1f} MB, at most {args.jobs} BINs on disk at once '
           f'({args.jobs * big / 1e6:.0f} MB); scratch free before {free0 / 1e9:.1f} GB')

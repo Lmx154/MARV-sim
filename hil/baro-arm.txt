@@ -1,0 +1,40 @@
+center
+thr 0
+mode alt
+sleep 1
+baro off
+sleep 3
+status
+arm
+sleep 3
+disarm
+sleep 2
+baro on
+sleep 3
+arm_wait 30
+sleep 3
+disarm
+sleep 7
+baro off
+sleep 3
+arm
+sleep 3
+disarm
+sleep 1
+baro on
+sleep 3
+arm_wait 30
+sleep 2
+baro off
+sleep 3
+status
+disarm
+sleep 7
+arm
+sleep 3
+disarm
+sleep 1
+baro on
+sleep 3
+status
+quit
