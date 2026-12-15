@@ -2,6 +2,8 @@
 use crate::backend::Truth;
 use crate::pilot::Report;
 use fw_core::dflog::{self, HEAD1, HEAD2, RecordDef};
+use fw_core::esc::{EscLine, EscStatus, LINES};
+use mavlink_device::ParamValue;
 use fw_flight::imu::ImuReading;
 use fw_flight::step::{StepOut, encode_mode, encode_spn, encode_step};
 use std::path::Path;
@@ -89,6 +91,9 @@ pub struct Counts {
     pub pil: u64,
     pub nki: u64,
     pub exc: u64,
+    pub esc: u64,
+    pub bat: u64,
+    pub parm: u64,
 }
 
 pub struct Log {
@@ -190,6 +195,50 @@ impl Log {
         let n = dflog::encode_exc(&mut buf, t_us, l.ax, l.st, l.val_any);
         self.append(&buf, n);
         self.counts.exc += 1;
+    }
+
+    pub fn esc(&mut self, t_us: u64, erpm: &[Option<(u32, u64)>; LINES], since_us: u64, flight_spin: bool, step_delay_us: u16) {
+        let mut status = EscStatus::INITIAL;
+        status.flight_spin = flight_spin;
+        status.lines = erpm.map(|e| EscLine { erpm: e, ..EscLine::INITIAL });
+        let f = fw_flight::esc::log_fields(&status, since_us);
+        let mut buf = [0u8; 64];
+        let n = dflog::encode_esc(&mut buf, t_us, f.erpm, f.volts_cv, f.temp_c, f.flags, step_delay_us);
+        self.append(&buf, n);
+        self.counts.esc += 1;
+    }
+
+    pub fn bat(&mut self, t_us: u64, volt_v: f32, curr_a: f32) {
+        let mut buf = [0u8; 64];
+        let n = dflog::encode_bat(&mut buf, t_us, 0, volt_v, curr_a);
+        self.append(&buf, n);
+        self.counts.bat += 1;
+    }
+
+    pub fn parm(&mut self, t_us: u64, name: &str, value_any: f32, default_any: f32) {
+        let mut buf = [0u8; 64];
+        let n = dflog::encode_parm(&mut buf, t_us, name.as_bytes(), value_any, default_any);
+        self.append(&buf, n);
+        self.counts.parm += 1;
+    }
+
+    pub fn parm_table(&mut self, t_us: u64, in_force_any: &dyn Fn(&str) -> Option<f32>) {
+        for def in fw_settings::TABLE.iter() {
+            let as_f32 = |v: ParamValue| match v {
+                ParamValue::I32(v) => v as f32,
+                ParamValue::F32(v) => v,
+            };
+            let default = as_f32(def.default);
+            self.parm(t_us, def.name, in_force_any(def.name).unwrap_or(default), default);
+        }
+    }
+
+    pub fn parm_changed(&mut self, t_us: u64, name: &str, value_any: f32) {
+        let default = fw_settings::TABLE.iter().find(|d| d.name == name).map_or(0.0, |d| match d.default {
+            ParamValue::I32(v) => v as f32,
+            ParamValue::F32(v) => v,
+        });
+        self.parm(t_us, name, value_any, default);
     }
 
     pub fn nki(&mut self, t_us: u64, inst: u8, src: u8, inn_meas: f32, var_meas2: f32, ok: u8) {

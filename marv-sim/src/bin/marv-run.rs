@@ -157,6 +157,25 @@ fn vertical_filter(t: &Tuning) -> Result<Eskf, String> {
     Eskf::with_gps_vd(t).map_err(|e| format!("Eskf (vertical): {e:?}"))
 }
 
+fn parm_in_force(name: &str, scenario: &Scenario) -> Option<f32> {
+    use fw_flight::hover_ref::{Settings, Source};
+    use fw_settings::{flight, hover};
+    if let (Some(g), Some(i)) = (PARAM_GAINS.get(), GAIN_NAMES.iter().position(|n| *n == name)) {
+        return Some(g.values_any[i]);
+    }
+    let seeded = scenario.hover_ref_n.map(|r| r as f32).filter(|r| r.to_bits() != Settings::DEFAULT.ref_n.to_bits());
+    match name {
+        flight::SPEED_XY => PILOT_SPEED.get().copied(),
+        flight::EXC_AXIS => scenario.excite.map(|x| f32::from(x.axis)),
+        flight::EXC_WAVE => scenario.excite.map(|x| f32::from(x.wave)),
+        flight::EXC_SCALE => scenario.excite.map(|x| x.scale_frac),
+        hover::REF_N => seeded,
+        hover::REF_SRC => seeded.map(|_| Source::Seed as i32 as f32),
+        hover::REF_CARD => seeded.map(|_| fw_flight::hover_ref::card_hash() as f32),
+        _ => None,
+    }
+}
+
 fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>) -> Result<Flight<E, C, A>, String> {
     if let Some(g) = PARAM_GAINS.get()
         && !flight.set_gains(*g)
@@ -1483,6 +1502,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
         a.volts_v + (b.volts_v - a.volts_v) * (t - a.t_us) as f64 / (b.t_us - a.t_us) as f64
     };
     let mut flight_steps: u64 = 0;
+    let mut esc_since_us: u64 = 0;
     let mut ran = 0;
     let mut faults = Faults::default();
     let (mut phase_baro_lost, mut phase_gnss_lost) = (false, false);
@@ -1684,7 +1704,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if truth.t_us >= bnext {
                 bnext = truth.t_us + 100_000;
                 let t_ms = (truth.t_us + off) / 1000;
-                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { pack_v: world.plant.pack_v().unwrap_or_else(|| volts_at(truth.t_us)) as f32, t_ms }));
+                let pack_v = world.plant.pack_v().unwrap_or_else(|| volts_at(truth.t_us)) as f32;
+                log.bat(truth.t_us, pack_v, world.plant.pack_current_a().unwrap_or(0.0) as f32);
+                let up = bmon.step(&bcfg, t_ms, barmed, Some(fw_core::battery::Sample { pack_v, t_ms }));
                 let cell = up.cell | if bmon.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 };
                 if cell != bcell || MSN.with(|m| m.borrow().batt.is_empty()) {
                     MSN.with(|m| m.borrow_mut().batt.push((truth.t_us, cell)));
@@ -1706,9 +1728,14 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 flight.set_command(StationCommand { command, link: if c.2 { CLink::Radio } else { CLink::Usb } });
                 cmd_now = Some(name);
             }
-            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_lines(world.plant.rotor_speeds_rads(), sensors_f.imu1.t_us) });
+            let erpm_in = erpm_lines(world.plant.rotor_speeds_rads(), sensors_f.imu1.t_us);
+            let out_f = flight.step(&FlightInputs { sensors: sensors_f, rc: pending.take(), erpm: erpm_in });
             if let Some(a) = flight.take_hover_adoption() {
                 trace.adoptions.push(Adoption { t_us: sensors_f.imu1.t_us, old_n: a.old_n as f64, new_n: a.new_n as f64 });
+                let t_log = sensors_f.imu1.t_us.saturating_sub(off);
+                log.parm_changed(t_log, fw_settings::hover::REF_N, a.new_n);
+                log.parm_changed(t_log, fw_settings::hover::REF_SRC, fw_flight::hover_ref::Source::Learned as i32 as f32);
+                log.parm_changed(t_log, fw_settings::hover::REF_CARD, fw_flight::hover_ref::card_hash() as f32);
             }
             if let Some(name) = cmd_now {
                 use fw_flight::hands_off::CommandResult;
@@ -1778,6 +1805,11 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             log.rotors(truth.t_us, levels, world.plant.rotor_speeds_rads());
             if due.block {
                 log.step(&out);
+            }
+            if due.esc {
+                let seen = erpm_in.map(|l| l.map(|(e, t)| (e, t.saturating_sub(off))));
+                log.esc(out.t_us, &seen, esc_since_us, out.motors.throttles().is_some(), 0);
+                esc_since_us = out.t_us;
             }
             if mode_log.pending(&out) {
                 log.mode(&out);
@@ -2384,6 +2416,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             log.msg(0, &format!("ground {} {part}", r.cell.ground + 1));
         }
     }
+    log.parm_table(0, &|name| parm_in_force(name, scenario));
     let mut pilot = match scenario.pilot {
         Some(p) => Some(Pilot::new(card, env, p, scenario.phases.clone())?),
         None => None,

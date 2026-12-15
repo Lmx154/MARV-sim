@@ -24,8 +24,8 @@ PER_STEP = {
     'MOT': ('Arm', 'Mode', 'A0', 'A1', 'A2', 'A3', 'C0', 'C1', 'C2', 'C3'),
 }
 ESC_FIELDS = ('E0', 'E1', 'E2', 'E3', 'Fl', 'XDly')
-BAT_FIELDS = ('V',)
-PARM_NAMES = ('ATC_RAT_RLL_P', 'ATC_ANG_RLL_P', 'EXC_AXIS', 'EXC_WAVE', 'EXC_SCALE')
+BAT_FIELDS = ('Volt',)
+PARM_NAMES = ('ATC_RAT_RLL_P', 'ATC_ANG_RP_P', 'EXC_AXIS', 'EXC_WAVE', 'EXC_SCALE')
 ESC_BEFORE_US = 2000
 BAT_PERIOD_US = 100_000
 
