@@ -1,0 +1,17 @@
+# PN-1 (2026-12-15) "need" per quantity: the upper bounds of the blind-test tolerance, NOT the tolerance.
+# The tolerance is min(need, |mean error on calibration seeds 101..120| + 3 s) per quantity; give identify_blind.py that file.
+# b and g are relative errors, tau_plus_Td is in seconds.
+# b, g: at most 10 % (0.83 dB of loop gain, 14 % of the 6 dB gain margin, a CHOICE).
+# tau_plus_Td: 5 deg of phase at the crossover, wc = P/J: 32.2 rad/s roll, 32.1 pitch, 9.6 yaw (tuning.rs:91-97): 2.7, 2.7, 9.1 ms.
+[b]
+roll = 0.10
+pitch = 0.10
+yaw = 0.10
+
+[tau_plus_Td]
+roll = 0.0027
+pitch = 0.0027
+yaw = 0.0091
+
+[g]
+thrust = 0.10
