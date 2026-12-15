@@ -411,13 +411,7 @@ fn plant_card(card: &Card, point: Option<Point>, map: &Map, air: &Air, payload: 
     let mut c = card.clone();
     payload.apply(&mut c)?;
     if let Some(p) = point {
-        let prop = &mut c.propulsion;
-        prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
-        c.mass.inertia.v = c.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
-        if let Some(lag) = p.lag_s {
-            prop.time_constant_up.v = Some(lag);
-            prop.time_constant_down.v = Some(lag);
-        }
+        p.apply(&mut c);
     }
     if let Some(w) = map.speed_at_level_min_rads {
         c.propulsion.speed_at_level_min.v = Some(w);

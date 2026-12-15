@@ -1330,13 +1330,7 @@ mod tests {
         for text in ["1.1,0.9,0.04", "0.8,1.2,-", "1,1,0.05"] {
             let p = Point::parse(text).unwrap();
             let mut run = card.clone();
-            let prop = &mut run.propulsion;
-            prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
-            run.mass.inertia.v = run.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
-            if let Some(lag) = p.lag_s {
-                prop.time_constant_up.v = Some(lag);
-                prop.time_constant_down.v = Some(lag);
-            }
+            p.apply(&mut run);
             assert_eq!(perturbed_card(&card, Some(p)).unwrap(), run, "{text}");
         }
     }
@@ -1370,13 +1364,7 @@ mod tests {
         for text in ["1.1,0.9,0.04", "1,1.25,-"] {
             let p = Point::parse(text).unwrap();
             let mut run = card.clone();
-            let prop = &mut run.propulsion;
-            prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
-            run.mass.inertia.v = run.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
-            if let Some(lag) = p.lag_s {
-                prop.time_constant_up.v = Some(lag);
-                prop.time_constant_down.v = Some(lag);
-            }
+            p.apply(&mut run);
             assert_eq!(fly(&card, Some(p), 200), fly(&run, None, 200), "{text}");
         }
     }
