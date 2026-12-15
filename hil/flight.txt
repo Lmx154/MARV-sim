@@ -1,8 +1,7 @@
 center
 thr 0
 mode alt
-sleep 8
-arm
+arm_wait 30
 sleep 2
 thr 0.75
 sleep 4

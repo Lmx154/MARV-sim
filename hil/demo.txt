@@ -1,7 +1,6 @@
 center
 thr 0
-sleep 2
-arm
+arm_wait 30
 sleep 2
 thr 0.8
 sleep 3

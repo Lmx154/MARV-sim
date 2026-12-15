@@ -42,6 +42,8 @@ const RC_SWITCH_HIGH_US: u16 = 2000;
 const RC_SWITCH_LOW_US: u16 = 1000;
 const RC_MODE_LOW_US: u16 = 1100;
 const RC_MODE_HIGH_US: u16 = 1900;
+const ARM_LOW_US: u64 = 500_000;
+const ARM_HIGH_US: u64 = 1_000_000;
 const READ_WAIT: Duration = Duration::from_millis(2);
 const SETTLE_DEFAULT_S: f64 = 12.0;
 const RTT_BUCKET_US: u64 = 10;
@@ -58,18 +60,22 @@ const WIND_ROTOR_DRAG_N_PER_MPS: f64 = 0.2;
 const GUST_TAU_S: f64 = 2.0;
 const GUST_STREAM: u64 = 20;
 const ENV_WORDS: [&str; 3] = ["payload", "thrust", "wind"];
-const RC_WORDS: [&str; 7] = ["arm", "disarm", "mode", "mission", "thr", "stick", "center"];
+const RC_WORDS: [&str; 8] = ["arm", "arm_wait", "disarm", "mode", "mission", "thr", "stick", "center"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+static ARM_WAITING: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "usage: marv-hil [--port /dev/serial/by-id/...-if02] [--card marv-card/marv.toml] [--env env/default.toml]
                 [--seed 1] [--gz 127.0.0.1:14660 | --no-gz] [--script <file>] [--no-reset] [--selftest]
                 [--rc virtual|none] [--settle <s>] [--payload-kg <kg>] [--thrust-gain <g>]
                 [--point <kf_scale>,<inertia_scale>,<lag_s or ->]
                 [--wind-mps <s>] [--wind-from-deg <d>] [--gust-mps <sd>]
-Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | disarm | mode angle|alt|pos | mission on|off |
+Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | arm_wait <s> | disarm | mode angle|alt|pos | mission on|off |
 thr <0..1> | stick <roll> <pitch> <yaw> (-1..1) | center | status | mute | quit. Rc frames start with the first such command.
+arm_wait <s> arms like a pilot who waits for the vehicle: arm switch low, then high; if any motor level is above 0 within 1 s
+the script goes on, else the switch goes low and it tries again; after <s> seconds of the board's clock it stops with a message
+and a non-zero exit, switch low. Use it in a script instead of a fixed `sleep` before `arm`.
 --rc none refuses those RC commands and never sends an Rc frame (fly with a real transmitter). --settle <s> (default 12):
 RC commands wait until the board has run that long since its (re)start. A summary line is printed at exit.
 The board is the clock master. This tool opens the board's second USB serial port, steps the plant by each Motors frame
@@ -504,8 +510,15 @@ fn console(script: Option<PathBuf>, tx: Sender<String>) {
                 while !READY.load(Ordering::SeqCst) && !STOP.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                let waiting = line.starts_with("arm_wait ");
+                if waiting {
+                    ARM_WAITING.store(true, Ordering::SeqCst);
+                }
                 if tx.send(line.to_string()).is_err() {
                     return;
+                }
+                while waiting && ARM_WAITING.load(Ordering::SeqCst) && !STOP.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             }
             let _ = tx.send("quit".to_string());
@@ -641,6 +654,55 @@ impl World {
     }
 }
 
+fn arm_wait_seconds(line: &str) -> Option<f64> {
+    line.strip_prefix("arm_wait ")?.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s > 0.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmPoll {
+    Waiting,
+    Armed,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArmWait {
+    timeout_us: u64,
+    start_us: Option<u64>,
+    phase_us: u64,
+    high: bool,
+}
+
+impl ArmWait {
+    fn new(timeout_s: f64) -> ArmWait {
+        ArmWait { timeout_us: (timeout_s * 1e6) as u64, start_us: None, phase_us: 0, high: false }
+    }
+
+    fn step(&mut self, t_us: u64, motor_on: bool, arm_switch: &mut bool) -> ArmPoll {
+        let start = *self.start_us.get_or_insert_with(|| {
+            self.phase_us = t_us;
+            t_us
+        });
+        if self.high && motor_on {
+            return ArmPoll::Armed;
+        }
+        if t_us.saturating_sub(start) >= self.timeout_us {
+            *arm_switch = false;
+            return ArmPoll::TimedOut;
+        }
+        let held_us = t_us.saturating_sub(self.phase_us);
+        if self.high && held_us >= ARM_HIGH_US {
+            self.high = false;
+            self.phase_us = t_us;
+        } else if !self.high && held_us >= ARM_LOW_US {
+            self.high = true;
+            self.phase_us = t_us;
+        }
+        *arm_switch = self.high;
+        ArmPoll::Waiting
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     motors: u32,
@@ -696,6 +758,8 @@ struct Session<P: Port> {
     sent_at: Vec<Option<Instant>>,
     prev_t_us: Option<u64>,
     radio: Radio,
+    arm_wait: Option<ArmWait>,
+    arm_failed: bool,
     rc_active: bool,
     rc_due_us: u64,
     stats: Stats,
@@ -719,6 +783,8 @@ impl<P: Port> Session<P> {
             sent_at: vec![None; TOKEN_RING],
             prev_t_us: None,
             radio: Radio::new(),
+            arm_wait: None,
+            arm_failed: false,
             rc_active: false,
             rc_due_us: 0,
             stats: Stats::default(),
@@ -801,6 +867,23 @@ impl<P: Port> Session<P> {
         if levels.iter().any(|l| *l > 0) {
             self.tally.armed_us += dt_us;
         }
+        if let Some(mut wait) = self.arm_wait {
+            let poll = wait.step(m.t_us, levels.iter().any(|l| *l > 0), &mut self.radio.arm);
+            match poll {
+                ArmPoll::Waiting => self.arm_wait = Some(wait),
+                ArmPoll::Armed => {
+                    self.arm_wait = None;
+                    ARM_WAITING.store(false, Ordering::SeqCst);
+                    println!("hil> arm_wait: armed after {:.1} s", m.t_us.saturating_sub(wait.start_us.unwrap_or(m.t_us)) as f64 / 1e6);
+                }
+                ArmPoll::TimedOut => {
+                    self.arm_wait = None;
+                    self.arm_failed = true;
+                    ARM_WAITING.store(false, Ordering::SeqCst);
+                    println!("hil> arm_wait: the vehicle did not arm within {:.1} s, arm switch low, script stopped", wait.timeout_us as f64 / 1e6);
+                }
+            }
+        }
         if self.rc_active && m.t_us >= self.rc_due_us {
             self.rc_due_us = m.t_us + RC_PERIOD_US;
             self.queue(&hil::Message::Rc(hil::Rc { channels_us: self.radio.channels_us() }));
@@ -844,7 +927,24 @@ impl<P: Port> Session<P> {
                 }
                 Err(e) => println!("hil> {e}"),
             },
-            _ if !self.rc_virtual && is_rc_command(line) => println!("hil: rc none: {line} refused"),
+            _ if !self.rc_virtual && is_rc_command(line) => {
+                println!("hil: rc none: {line} refused");
+                ARM_WAITING.store(false, Ordering::SeqCst);
+            }
+            _ if line.starts_with("arm_wait ") => {
+                match arm_wait_seconds(line) {
+                    Some(s) => {
+                        self.radio.arm = false;
+                        self.rc_active = true;
+                        self.arm_wait = Some(ArmWait::new(s));
+                        println!("hil> {line}");
+                    }
+                    None => {
+                        ARM_WAITING.store(false, Ordering::SeqCst);
+                        println!("hil> arm_wait <s>: a positive number of seconds");
+                    }
+                }
+            }
             _ => match self.radio.apply(line) {
                 Ok(()) => {
                     self.rc_active = true;
@@ -1017,6 +1117,9 @@ fn drive<P: Port>(session: &mut Session<P>, args: &Args, gz: Option<&(UdpSocket,
         }
         pending = held;
         session.iterate(READ_WAIT)?;
+        if session.arm_failed {
+            return Err("arm_wait: the vehicle did not arm in time".into());
+        }
         if let Some((sock, addr)) = gz.filter(|_| Instant::now() >= pose_due) {
             pose_due = (pose_due + POSE_PERIOD).max(Instant::now());
             let truth = session.world.backend.truth();
@@ -1138,6 +1241,59 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arm_wait_run(timeout_s: f64, arms_on_try: Option<u32>, until_us: u64) -> (ArmPoll, u64, bool, u32) {
+        let mut wait = ArmWait::new(timeout_s);
+        let mut switch = false;
+        let (mut rises, mut was_high) = (0u32, false);
+        let mut t_us = 1_000_000;
+        loop {
+            let high_before = switch;
+            let motor_on = arms_on_try.is_some_and(|n| rises >= n) && high_before;
+            let poll = wait.step(t_us, motor_on, &mut switch);
+            if switch && !was_high {
+                rises += 1;
+            }
+            was_high = switch;
+            if poll != ArmPoll::Waiting || t_us >= until_us {
+                return (poll, t_us - 1_000_000, switch, rises);
+            }
+            t_us += 1_000;
+        }
+    }
+
+    #[test]
+    fn arm_wait_goes_on_at_once_when_the_first_raise_arms() {
+        let (poll, took_us, switch, rises) = arm_wait_run(30.0, Some(1), 40_000_000);
+        assert_eq!((poll, rises, switch), (ArmPoll::Armed, 1, true));
+        assert!(took_us > ARM_LOW_US && took_us < ARM_LOW_US + 10_000, "{took_us}");
+    }
+
+    #[test]
+    fn arm_wait_arms_on_the_third_try_after_two_one_second_waits_with_the_switch_low_between() {
+        let (poll, took_us, switch, rises) = arm_wait_run(30.0, Some(3), 40_000_000);
+        assert_eq!((poll, rises, switch), (ArmPoll::Armed, 3, true));
+        let expected_us = 3 * ARM_LOW_US + 2 * ARM_HIGH_US;
+        assert!(took_us >= expected_us && took_us < expected_us + 10_000, "{took_us}");
+    }
+
+    #[test]
+    fn arm_wait_that_never_arms_times_out_with_the_switch_low() {
+        let (poll, took_us, switch, rises) = arm_wait_run(10.0, None, 40_000_000);
+        assert_eq!((poll, switch), (ArmPoll::TimedOut, false));
+        assert_eq!(took_us, 10_000_000);
+        assert!(rises >= 6, "{rises}");
+    }
+
+    #[test]
+    fn arm_wait_command_is_an_rc_word_and_refuses_a_bad_timeout() {
+        assert!(is_rc_command("arm_wait 30"));
+        for line in ["arm_wait", "arm_wait ", "arm_wait 0", "arm_wait -1", "arm_wait x", "arm_wait NaN", "arm_wait inf"] {
+            assert_eq!(arm_wait_seconds(line), None, "{line}");
+        }
+        assert_eq!(arm_wait_seconds("arm_wait 30"), Some(30.0));
+        assert_eq!(arm_wait_seconds("arm_wait 2.5 "), Some(2.5));
+    }
 
     #[test]
     fn gcr_replies_round_trip_through_the_firmware_decoder() {

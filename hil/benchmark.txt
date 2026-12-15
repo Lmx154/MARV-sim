@@ -1,21 +1,6 @@
 center
 thr 0
-sleep 2
-arm
-sleep 2
-thr 0.8
-sleep 3
-center
-sleep 10
-thr 0.2
-sleep 8
-thr 0
-disarm
-sleep 3
-center
-thr 0
-sleep 2
-arm
+arm_wait 30
 sleep 2
 thr 0.8
 sleep 3
@@ -28,8 +13,20 @@ disarm
 sleep 3
 center
 thr 0
+arm_wait 30
 sleep 2
-arm
+thr 0.8
+sleep 3
+center
+sleep 10
+thr 0.2
+sleep 8
+thr 0
+disarm
+sleep 3
+center
+thr 0
+arm_wait 30
 sleep 2
 thr 0.8
 sleep 3

@@ -1,8 +1,7 @@
 center
 thr 0
-sleep 2
 status
-arm
+arm_wait 30
 sleep 2
 status
 thr 0.8
