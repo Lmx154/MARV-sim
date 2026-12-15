@@ -155,9 +155,9 @@ pub fn judge(verdict: &Verdict, trace: &Trace) -> (Vec<Check>, Vec<String>) {
             max_overshoot_rp_pct, max_overshoot_yaw_pct } => {
             let mut checks = Vec::new();
             let axes: [(&str, f64, Signal, Signal, f64, f64); 3] = [
-                ("roll", roll_at_s, |s| euler_deg(s.nav_quat)[0], |s| euler_deg(s.sp_quat)[0], step_angle_deg,
+                ("roll", roll_at_s, |s| euler_deg(s.truth_quat)[0], |s| euler_deg(s.sp_quat)[0], step_angle_deg,
                     max_overshoot_rp_pct),
-                ("pitch", pitch_at_s, |s| euler_deg(s.nav_quat)[1], |s| euler_deg(s.sp_quat)[1], step_angle_deg,
+                ("pitch", pitch_at_s, |s| euler_deg(s.truth_quat)[1], |s| euler_deg(s.sp_quat)[1], step_angle_deg,
                     max_overshoot_rp_pct),
                 ("yaw", yaw_at_s, |s| s.truth_rates_rads[2].to_degrees(), |s| s.sp_heading_rate_rads.to_degrees(),
                     step_yaw_rate_deg_per_s, max_overshoot_yaw_pct),
