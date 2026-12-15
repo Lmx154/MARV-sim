@@ -5,6 +5,8 @@ use marv_sim::scenario::{Point, Scenario};
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::{MotorModel, NativeBackend, Plant, Reaction, TopEnd, Truth};
 
+static TOPEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const TICK_US: u64 = 125;
 const ESC_TICKS: u64 = 8;
 const BASE_LEVEL: u16 = 540;
@@ -112,12 +114,19 @@ fn quiet_imu(s: &Setup) -> ImuModel {
     ImuModel::new("imu1", &profile, &s.env, Rng::new(1, 1)).unwrap_or_else(|e| die(&e))
 }
 
-fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> Vec<Sample> {
+fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Sample>, f64) {
     let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
+    let topend = TOPEND.load(std::sync::atomic::Ordering::Relaxed);
+    if topend {
+        plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+        plant.set_rest_voltage(Some(16.0));
+    }
+    let volts = if topend { plant.pack_v() } else { None };
     let mut speeds = [0.0; 4];
     for (w, level) in speeds.iter_mut().zip(base) {
-        *w = plant.speed_for_rads(level, None);
+        *w = plant.speed_for_rads(level, volts);
     }
+    let mut ratio = 1.0;
     plant.set_rotor_speeds(speeds);
     let mut backend = NativeBackend::new(&s.plant_card, truth_at_rest()).unwrap_or_else(|e| die(&e));
     let mut imu = quiet_imu(s);
@@ -135,6 +144,9 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> Vec<Sampl
             *t += c;
         }
         let truth = backend.step(&wrench, TICK_US).clone();
+        if truth.t_us == t0_us - t0_us % TICK_US {
+            ratio = plant.rotor_speeds_rads()[0] / level_speed(&s.nominal, base[0]);
+        }
         if truth.t_us.is_multiple_of(IMU_PERIOD_US) {
             let sample = imu.sample(&truth);
             out.push(Sample {
@@ -145,7 +157,7 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> Vec<Sampl
             newest = if truth.t_us >= t0_us { step } else { base };
         }
     }
-    out
+    (out, ratio)
 }
 
 fn fit(points: &[(f64, f64)]) -> (f64, f64) {
@@ -186,7 +198,7 @@ fn pulse(s: &Setup, amount: i32) {
         let (tq_down, th_down) = demand_card(&s.nominal, down);
         for phase in 0..PHASES {
             let t0_us = SETTLE_US + phase * IMU_PERIOD_US;
-            let (a, b) = (open_loop(s, [BASE_LEVEL; 4], up, t0_us), open_loop(s, [BASE_LEVEL; 4], down, t0_us));
+            let ((a, ratio), (b, _)) = (open_loop(s, [BASE_LEVEL; 4], up, t0_us), open_loop(s, [BASE_LEVEL; 4], down, t0_us));
             let window = |x: &Sample| x.t_us >= t0_us + WINDOW_FROM_US && x.t_us <= t0_us + WINDOW_TO_US;
             if axis < 3 {
                 let pts: Vec<(f64, f64)> =
@@ -195,6 +207,7 @@ fn pulse(s: &Setup, amount: i32) {
                 let crossing_s = -intercept / slope;
                 let delta = tq_up[axis] - tq_down[axis];
                 if phase == 0 {
+                    println!("c {ratio:.6}");
                     println!("b {name} {:.9e} {}", slope / delta, pts.len());
                 }
                 println!("moment {name} {phase} {:.9e}", crossing_s - t0_us as f64 * 1e-6);
@@ -276,6 +289,7 @@ fn main() {
     let s = setup(&args);
     match args.first().map(String::as_str) {
         Some("pulse") => {
+            TOPEND.store(args.iter().any(|a| a == "--topend"), std::sync::atomic::Ordering::Relaxed);
             let amount = args.iter().position(|a| a == "--levels").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<i32>().ok()).unwrap_or(1);
             pulse(&s, amount);
         }
