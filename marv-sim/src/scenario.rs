@@ -152,6 +152,7 @@ pub struct RcRow {
     pub arm: bool,
     pub mode: Switch3,
     pub mission: bool,
+    pub excite: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -423,7 +424,7 @@ fn ranged(t: &Table, table: &str, key: &str, lo: f64, hi: f64) -> Result<f32, St
 }
 
 fn rc_script(rc: &Table) -> Result<Vec<RcRow>, String> {
-    let keys = ["t_s", "roll", "pitch", "yaw", "throttle", "arm", "mode", "mission"];
+    let keys = ["t_s", "roll", "pitch", "yaw", "throttle", "arm", "mode", "mission", "excite"];
     let mut script: Vec<RcRow> = Vec::new();
     for (i, row) in rows(rc, "rc", "script", &keys)?.into_iter().enumerate() {
         let name = format!("rc.script[{i}]");
@@ -446,6 +447,7 @@ fn rc_script(rc: &Table) -> Result<Vec<RcRow>, String> {
                 Some(_) => return Err(format!("{name}.mode: must be \"low\", \"middle\" or \"high\"")),
             },
             mission: flag_of(row, &name, "mission")?,
+            excite: flag_of(row, &name, "excite")?,
         });
     }
     if script.is_empty() {

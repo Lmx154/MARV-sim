@@ -193,7 +193,7 @@ struct Radio {
 
 impl Radio {
     fn sample(&self, t_us: u64) -> RcSample {
-        RcSample { sticks: self.sticks, arm: self.arm, switch6: self.mode, source: RcSource::Receiver, mission: self.mission, t_us }
+        RcSample { sticks: self.sticks, arm: self.arm, switch6: self.mode, source: RcSource::Receiver, mission: self.mission, excite: false, t_us }
     }
 
     fn apply(&mut self, line: &str) -> Result<(), String> {

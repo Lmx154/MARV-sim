@@ -263,7 +263,7 @@ impl Pilot {
         }
         let [roll, pitch, throttle, yaw] = self.sticks.map(|x| x as f32);
         Some(Report {
-            row: RcRow { t_us: now_us, roll_norm: roll, pitch_norm: pitch, yaw_norm: yaw, throttle_norm: throttle, arm: self.arm, mode: self.mode, mission: self.mission },
+            row: RcRow { t_us: now_us, roll_norm: roll, pitch_norm: pitch, yaw_norm: yaw, throttle_norm: throttle, arm: self.arm, mode: self.mode, mission: self.mission, excite: false },
             phase: self.index,
             mode,
             reference_meas,

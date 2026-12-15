@@ -1496,7 +1496,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             if (k - 1).is_multiple_of(period) {
                 let sticks = Sticks { roll_norm: row.roll_norm, pitch_norm: row.pitch_norm, throttle_norm: row.throttle_norm, yaw_norm: row.yaw_norm };
                 pending = Some(RcSample { sticks, arm: row.arm, switch6: row.mode, source, mission: row.mission,
-                    t_us: pinned.t_us - TICK_US });
+                    excite: row.excite, t_us: pinned.t_us - TICK_US });
             }
             if pinned.t_us.is_multiple_of(IMU_PERIOD_US) {
                 let s1 = world.imu1.sample(&pinned);
@@ -1561,7 +1561,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 let given = row;
                 let sticks = Sticks { roll_norm: given.roll_norm, pitch_norm: given.pitch_norm, throttle_norm: given.throttle_norm, yaw_norm: given.yaw_norm };
                 pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Crsf,
-                    mission: given.mission, t_us: now + off });
+                    mission: given.mission, excite: given.excite, t_us: now + off });
                 trace.rc_us.push(now);
                 log.rc(now, [given.roll_norm, given.pitch_norm, given.throttle_norm, given.yaw_norm], given.arm);
             }
@@ -1573,7 +1573,7 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
         {
             let sticks = Sticks { roll_norm: given.roll_norm, pitch_norm: given.pitch_norm, throttle_norm: given.throttle_norm, yaw_norm: given.yaw_norm };
             pending = Some(RcSample { sticks, arm: given.arm, switch6: given.mode, source: RcSource::Receiver,
-                mission: given.mission, t_us: now + off });
+                mission: given.mission, excite: given.excite, t_us: now + off });
             trace.rc_us.push(now);
             log.rc(now, [given.roll_norm, given.pitch_norm, given.throttle_norm, given.yaw_norm], given.arm);
         }
