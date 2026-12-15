@@ -4,6 +4,7 @@ use fw_core::sample::{BaroReading, GnssReading, MagReading};
 use marv_card::{Card, Env};
 use marv_sim::payload::{Item, Payload};
 use marv_sim::rng::Rng;
+use marv_sim::scenario::Point;
 use marv_sim::sensors::ImuModel;
 use marv_sim::slow_sensors::SlowSensors;
 use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
@@ -65,6 +66,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 const USAGE: &str = "usage: marv-hil [--port /dev/serial/by-id/...-if02] [--card marv-card/marv.toml] [--env env/default.toml]
                 [--seed 1] [--gz 127.0.0.1:14660 | --no-gz] [--script <file>] [--no-reset] [--selftest]
                 [--rc virtual|none] [--settle <s>] [--payload-kg <kg>] [--thrust-gain <g>]
+                [--point <kf_scale>,<inertia_scale>,<lag_s or ->]
                 [--wind-mps <s>] [--wind-from-deg <d>] [--gust-mps <sd>]
 Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | disarm | mode angle|alt|pos | mission on|off |
 thr <0..1> | stick <roll> <pitch> <yaw> (-1..1) | center | status | mute | quit. Rc frames start with the first such command.
@@ -76,7 +78,7 @@ At start it sends Reset (honoured only while disarmed), waits for the board to r
 so each session starts from a clean boot; --no-reset skips that.
 Vehicle and environment (defaults: the card and the env file). --payload-kg <kg>: a point mass at the card's centre of mass,
 negative for a lighter vehicle; the total must stay >= 0.5 kg. --thrust-gain <g> (0.5..1.5): propeller and motor efficiency,
-a scale on all four rotors' thrust. The card has no drag (placeholder 0), so while wind or gust is nonzero the rotors get 0.2 N/(m/s). --wind-mps <s> (0..15), --wind-from-deg <d> (0..360, meteorological: 0 = from north,
+a scale on all four rotors' thrust. The card has no drag (placeholder 0), so while wind or gust is nonzero the rotors get 0.2 N/(m/s). --point <kf_scale>,<inertia_scale>,<lag_s or -> (as marv-run): thrust coefficient and inertia scales and one motor lag, each kept inside the card's range; not together with --thrust-gain. --wind-mps <s> (0..15), --wind-from-deg <d> (0..360, meteorological: 0 = from north,
 90 = from east), --gust-mps <sd> (0..5, horizontal gusts, first-order lag 2 s). Console, at any time and in both --rc modes,
 applied at the next plant step with the plant state unchanged: payload <kg> | thrust <g> | wind <mps> <from_deg> <gust_mps>.
 `hil: env | mass ...` is printed at start and after every change.";
@@ -99,6 +101,7 @@ struct Args {
     settle_s: f64,
     payload_kg: Option<f64>,
     thrust_gain: Option<f64>,
+    point: Option<Point>,
     wind_mps: Option<f64>,
     wind_from_deg: Option<f64>,
     gust_mps: Option<f64>,
@@ -121,6 +124,7 @@ struct Ambient {
     card_drag_n_per_mps: f64,
     payload_kg: f64,
     thrust_gain: f64,
+    point: Option<Point>,
     wind_mps: f64,
     wind_from_deg: f64,
     gust_mps: f64,
@@ -169,15 +173,17 @@ impl Ambient {
     }
 
     fn line(&self) -> String {
+        let point = self.point.map_or(String::new(), |p| format!(" | point {}", p.text()));
         format!(
-            "hil: env | mass {:.3} kg (card {:.3} kg, payload {:.3} kg) | thrust gain {:.2} | wind {:.2} m/s from {:.2} deg | gust {:.2} m/s",
+            "hil: env | mass {:.3} kg (card {:.3} kg, payload {:.3} kg) | thrust gain {:.2} | wind {:.2} m/s from {:.2} deg | gust {:.2} m/s{}",
             self.mass_kg(),
             self.card_kg,
             self.payload_kg,
             self.thrust_gain,
             self.wind_mps,
             self.wind_from_deg,
-            self.gust_mps
+            self.gust_mps,
+            point
         )
     }
 
@@ -196,7 +202,23 @@ fn is_env_command(line: &str) -> bool {
     line.split_whitespace().next().is_some_and(|w| ENV_WORDS.contains(&w))
 }
 
+fn perturbed_card(card: &Card, point: Option<Point>) -> Result<Card, String> {
+    let mut plant_card = card.clone();
+    if let Some(p) = point {
+        let faults = p.range_errors(card);
+        if !faults.is_empty() {
+            return Err(format!("--point {}: {}", p.text(), faults.join("; ")));
+        }
+        p.apply(&mut plant_card);
+    }
+    Ok(plant_card)
+}
+
 fn parse_args() -> Result<Option<Args>, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
     let mut a = Args {
         port: None,
         card: "marv-card/marv.toml".into(),
@@ -210,11 +232,11 @@ fn parse_args() -> Result<Option<Args>, String> {
         settle_s: SETTLE_DEFAULT_S,
         payload_kg: None,
         thrust_gain: None,
+        point: None,
         wind_mps: None,
         wind_from_deg: None,
         gust_mps: None,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut v = || it.next().ok_or(format!("{k} needs a value"));
         match k.as_str() {
@@ -239,12 +261,16 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--payload-kg" => a.payload_kg = Some(finite(&v()?, "--payload-kg")?),
             "--thrust-gain" => a.thrust_gain = Some(in_range(&v()?, "--thrust-gain", THRUST_GAIN_RANGE)?),
+            "--point" => a.point = Some(Point::parse(&v()?)?),
             "--wind-mps" => a.wind_mps = Some(in_range(&v()?, "--wind-mps", WIND_RANGE_MPS)?),
             "--wind-from-deg" => a.wind_from_deg = Some(in_range(&v()?, "--wind-from-deg", WIND_FROM_RANGE_DEG)?),
             "--gust-mps" => a.gust_mps = Some(in_range(&v()?, "--gust-mps", GUST_RANGE_MPS)?),
             "-h" | "--help" => return Ok(None),
             _ => return Err(format!("unknown argument {k}")),
         }
+    }
+    if a.point.is_some() && a.thrust_gain.is_some() {
+        return Err("--point and --thrust-gain both scale thrust: give one of them".into());
     }
     Ok(Some(a))
 }
@@ -514,7 +540,8 @@ impl World {
         let join = |e: Vec<String>| e.join("\n");
         let card = Card::load(&args.card).map_err(join)?;
         let env = Env::load(&args.env).map_err(join)?;
-        let mut plant = Plant::new(&card, &env)?;
+        let plant_card = perturbed_card(&card, args.point)?;
+        let mut plant = Plant::new(&plant_card, &env)?;
         plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
         let initial = Truth {
             t_us: 0,
@@ -540,6 +567,7 @@ impl World {
             card_drag_n_per_mps: plant_drag_n_per_mps,
             payload_kg: 0.0,
             thrust_gain: 1.0,
+            point: args.point,
             wind_mps: mean[0].hypot(mean[1]),
             wind_from_deg: if mean[0] == 0.0 && mean[1] == 0.0 { 0.0 } else { (-mean[1]).atan2(-mean[0]).to_degrees().rem_euclid(360.0) },
             gust_mps: env.wind_gust_sd.v.unwrap_or(0.0).clamp(GUST_RANGE_MPS.0, GUST_RANGE_MPS.1),
@@ -1174,6 +1202,7 @@ mod tests {
             card_drag_n_per_mps: 0.0,
             payload_kg: 0.0,
             thrust_gain: 1.0,
+            point: None,
             wind_mps: 0.0,
             wind_from_deg: 0.0,
             gust_mps: 0.0,
@@ -1225,6 +1254,86 @@ mod tests {
         assert_eq!(a.rotor_drag_n_per_mps(), WIND_ROTOR_DRAG_N_PER_MPS);
         a.set_wind(0.0, 0.0, 0.0).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(a.rotor_drag_n_per_mps(), 0.0);
+    }
+
+    fn parse(args: &[&str]) -> Result<Option<Args>, String> {
+        parse_from(args.iter().map(|s| s.to_string()))
+    }
+
+    fn card() -> Card {
+        Card::load(format!("{}/../marv-card/marv.toml", env!("CARGO_MANIFEST_DIR"))).expect("card")
+    }
+
+    #[test]
+    fn point_flag_is_parsed_like_marv_run() {
+        let a = parse(&["--point", "1.1,0.9,0.04"]).unwrap().unwrap();
+        assert_eq!(a.point, Some(Point::parse("1.1,0.9,0.04").unwrap()));
+        let a = parse(&["--point", "1,1,-"]).unwrap().unwrap();
+        assert_eq!(a.point, Some(Point { kf_scale_ratio: 1.0, inertia_scale_ratio: 1.0, lag_s: None }));
+        assert!(parse(&[]).unwrap().unwrap().point.is_none());
+    }
+
+    #[test]
+    fn malformed_point_is_refused_naming_the_flag() {
+        for bad in ["1,1", "1,1,1,1", "a,1,-", "0,1,-", "-1,1,-", "1,nan,-", "1,1,0", ""] {
+            let e = parse(&["--point", bad]).err().unwrap_or_else(|| panic!("{bad} accepted"));
+            assert!(e.contains("--point"), "{e}");
+        }
+        assert!(parse(&["--point"]).is_err());
+    }
+
+    #[test]
+    fn point_with_thrust_gain_is_refused_and_thrust_gain_alone_is_unchanged() {
+        let e = parse(&["--point", "1,1,-", "--thrust-gain", "1.1"]).err().unwrap();
+        assert!(e.contains("--point") && e.contains("--thrust-gain"), "{e}");
+        let e = parse(&["--thrust-gain", "1.1", "--point", "1,1,-"]).err().unwrap();
+        assert!(e.contains("--thrust-gain"), "{e}");
+        let a = parse(&["--thrust-gain", "1.1"]).unwrap().unwrap();
+        assert_eq!((a.thrust_gain, a.point), (Some(1.1), None));
+    }
+
+    #[test]
+    fn point_outside_the_card_range_is_refused_naming_the_flag_and_the_range() {
+        let card = card();
+        for bad in ["1.31,1,-", "0.69,1,-", "1,1.26,-", "1,0.74,-", "1,1,0.029", "1,1,0.061"] {
+            let e = perturbed_card(&card, Some(Point::parse(bad).unwrap())).err().unwrap_or_else(|| panic!("{bad} accepted"));
+            assert!(e.contains("--point") && e.contains("card range"), "{bad}: {e}");
+        }
+        for good in ["1.3,1.25,0.06", "0.7,0.75,0.03", "1,1,-"] {
+            perturbed_card(&card, Some(Point::parse(good).unwrap())).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn no_point_leaves_the_plant_card_unchanged_and_the_header_silent() {
+        let card = card();
+        assert_eq!(perturbed_card(&card, None).unwrap(), card);
+        assert_eq!(perturbed_card(&card, Some(Point::parse("1,1,-").unwrap())).unwrap(), card);
+        assert!(!ambient().line().contains("point"));
+    }
+
+    #[test]
+    fn header_states_the_point_in_force() {
+        let mut a = ambient();
+        a.point = Some(Point::parse("1.1,0.9,0.04").unwrap());
+        assert!(a.line().ends_with("| point kF x1.1 J x0.9 lag 0.040"), "{}", a.line());
+    }
+
+    #[test]
+    fn hil_plant_card_equals_the_one_marv_run_builds_for_the_same_point() {
+        let card = card();
+        for text in ["1.1,0.9,0.04", "0.8,1.2,-", "1,1,0.05"] {
+            let p = Point::parse(text).unwrap();
+            let mut run = card.clone();
+            let prop = &mut run.propulsion;
+            prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
+            run.mass.inertia.v = run.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
+            if let Some(lag) = p.lag_s {
+                prop.time_constant_up.v = Some(lag);
+                prop.time_constant_down.v = Some(lag);
+            }
+            assert_eq!(perturbed_card(&card, Some(p)).unwrap(), run, "{text}");
+        }
     }
 
     #[test]

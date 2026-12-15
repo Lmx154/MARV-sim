@@ -1248,6 +1248,42 @@ impl Point {
         Ok(Point { kf_scale_ratio: num(kf)?, inertia_scale_ratio: num(inertia)?, lag_s })
     }
 
+    pub fn apply(&self, card: &mut Card) {
+        let prop = &mut card.propulsion;
+        prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * self.kf_scale_ratio);
+        card.mass.inertia.v = card.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * self.inertia_scale_ratio)));
+        if let Some(lag) = self.lag_s {
+            prop.time_constant_up.v = Some(lag);
+            prop.time_constant_down.v = Some(lag);
+        }
+    }
+
+    pub fn range_errors(&self, card: &Card) -> Vec<String> {
+        let mut errs = Vec::new();
+        let p = self;
+        let prop = &card.propulsion;
+        let thrust = &prop.thrust_coefficient;
+        if let Some(k) = thrust.v {
+            errs.extend(outside("point kf_scale -> propulsion.thrust_coefficient", &thrust.unit, k * p.kf_scale_ratio, thrust.v, &thrust.range));
+        }
+        let inertia = &card.mass.inertia;
+        if let Some(j) = inertia.v {
+            for (r, row) in j.iter().enumerate() {
+                for (c, &x) in row.iter().enumerate() {
+                    errs.extend(outside(&format!("point inertia_scale -> mass.inertia[{r}][{c}]"), &inertia.unit,
+                        x * p.inertia_scale_ratio, Some(x), &inertia.range));
+                }
+            }
+        }
+        if let Some(lag) = p.lag_s {
+            for (key, rec) in [("propulsion.time_constant_up", &prop.time_constant_up),
+                ("propulsion.time_constant_down", &prop.time_constant_down)] {
+                errs.extend(outside(&format!("point lag_s -> {key}"), &rec.unit, lag, rec.v, &rec.range));
+            }
+        }
+        errs
+    }
+
     pub fn text(&self) -> String {
         let lag = self.lag_s.map_or("card".to_string(), |l| format!("{l:.3}"));
         format!("kF x{} J x{} lag {lag}", self.kf_scale_ratio, self.inertia_scale_ratio)
@@ -1449,28 +1485,8 @@ impl Spread {
     }
 
     pub fn range_errors(&self, cell: &Cell, card: &Card, env: &Env) -> Vec<String> {
-        let mut errs = Vec::new();
-        let p = self.points[cell.point];
+        let mut errs = self.points[cell.point].range_errors(card);
         let prop = &card.propulsion;
-        let thrust = &prop.thrust_coefficient;
-        if let Some(k) = thrust.v {
-            errs.extend(outside("point kf_scale -> propulsion.thrust_coefficient", &thrust.unit, k * p.kf_scale_ratio, thrust.v, &thrust.range));
-        }
-        let inertia = &card.mass.inertia;
-        if let Some(j) = inertia.v {
-            for (r, row) in j.iter().enumerate() {
-                for (c, &x) in row.iter().enumerate() {
-                    errs.extend(outside(&format!("point inertia_scale -> mass.inertia[{r}][{c}]"), &inertia.unit,
-                        x * p.inertia_scale_ratio, Some(x), &inertia.range));
-                }
-            }
-        }
-        if let Some(lag) = p.lag_s {
-            for (key, rec) in [("propulsion.time_constant_up", &prop.time_constant_up),
-                ("propulsion.time_constant_down", &prop.time_constant_down)] {
-                errs.extend(outside(&format!("point lag_s -> {key}"), &rec.unit, lag, rec.v, &rec.range));
-            }
-        }
         if let Some(w) = self.maps[cell.map].speed_at_level_min_rads {
             let r = &prop.speed_at_level_min;
             errs.extend(outside("map speed_at_level_min -> propulsion.speed_at_level_min", &r.unit, w, r.v, &r.range));
