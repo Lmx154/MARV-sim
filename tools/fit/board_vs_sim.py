@@ -19,6 +19,11 @@ Gate, as fixed before any board log of this package was identified (the PN-7 tex
     (yaw); the extra delay is read from the link-delay file written before the identifier ran on any board log (UNKNOWN there: reported UNKNOWN,
     not judged). Yaw against 2.7 ms is printed too. The same with the mean of the board flights is printed for information.
   A wave passes when all of its quantities pass. Overall (owner's correction, PN-7 says every board estimate): the gate passes only when BOTH waves pass; each is printed.
+Validity (P5-D, written before the c4..c6 flights): a flight is VOID, whatever its values, when the simulated vehicle (marv-hil's plant, not the
+estimate) is lower than 2 m above ground at any time from 1 s before the start of a run to 1 s after its end. The plant height is the 'plant NED' z
+of the once-a-second lines of the flight's hil.txt (next to the log); those lines carry no board time, so the series is aligned with the board log by
+least squares against the logged steering position (SPN PD, 1 Hz samples of the estimate) over the offset of the first line; heights are interpolated
+between lines and 1 s of the 1 Hz sampling is added on each side of the window as margin. A wave with a void flight does not pass.
 Reported apart, not gated: r_up and r_dn of the truth, the identifier's error against each, per-flight values.
 
 The link probe (subcommand link) fits, to the eRPM the board logged, the rotor speed the logged motor levels would give through the plant's first-order
@@ -199,6 +204,40 @@ def board_truth(path, wave, scale, card, example, scen, truth):
     return runs, local_runs, ib.local_truth(local_runs, truth)
 
 
+MIN_HEIGHT_M = 2.0
+HEIGHT_PAD_S = 1.0
+
+
+def plant_heights(log_path, runs):
+    """Minimum plant height above ground per run, window from 1 s before the start to 1 s after the end (plus the 1 Hz sampling margin)."""
+    hil = Path(log_path).parent / 'hil.txt'
+    z = [float(m.group(1)) for m in (re.search(r'plant NED \S+ \S+ (\S+) m', l) for l in hil.read_text().splitlines()) if m]
+    if not z:
+        return None
+    h = -np.array(z)
+    log = dflog.arrays(str(log_path))
+    spn = log['SPN']
+    ts, hb = spn['TimeUS'] * 1e-6, -spn['PD'].astype(float)
+    k = np.arange(len(h))
+    air = h > 1.0
+    best = (None, 1e18)
+    for t0 in np.arange(ts[0] - 5.0, ts[-1], 0.05):
+        t = t0 + k[air]
+        if t[0] < ts[0] or t[-1] > ts[-1]:
+            continue
+        e = float(np.sum((np.interp(t, ts, hb) - h[air]) ** 2))
+        if e < best[1]:
+            best = (float(t0), e)
+    t0, e = best
+    tg = t0 + k
+    out = []
+    for r in runs:
+        w = np.arange(r['from_s'] - HEIGHT_PAD_S, r['to_s'] + HEIGHT_PAD_S, 0.05)
+        near = (tg >= w[0] - 1.0) & (tg <= w[-1] + 1.0)
+        out.append(dict(axis=r['axis'], min_height_m=float(min(np.interp(w, tg, h).min(), h[near].min() if near.any() else 1e9))))
+    return dict(t0_board_s=t0, rms_vs_estimate_m=float(np.sqrt(e / max(air.sum(), 1))), runs=out)
+
+
 def cmd_board(a):
     card = ib.load_card()
     ib.PLANTS.append(PLANT)
@@ -216,13 +255,20 @@ def cmd_board(a):
         est = est_of(doc) if doc else {}
         if err:
             flags.append(err)
+        ph = plant_heights(path, runs)
+        void = ph is None or any(x['min_height_m'] < MIN_HEIGHT_M for x in ph['runs'])
         flights.append(dict(wave=a.wave, name=Path(path).parent.name, log=str(path), flags=flags, est=est, local=local_json(local),
+                            heights=ph, void=void,
                             runs=[dict(r, from_s=r['from_s'], to_s=r['to_s']) for r in runs],
                             local_runs=[dict(axis=x['axis'], base=[float(y) for y in x['base']], volts=x['volts'], step=[float(y) for y in x['step']],
                                              r_up=x['r_up'], r_dn=x['r_dn'], formula_check=x['formula_check'], n_base=x['n_base']) for x in local_runs]))
     shutil.rmtree(work, ignore_errors=True)
     Path(a.out).write_text(json.dumps(dict(plant=PLANT, wave=a.wave, scale=a.scale, flights=flights), indent=1))
     print_table(flights, 'board')
+    for f in flights:
+        ph = f['heights']
+        print(f'validity {f["name"]}: ' + ('NO HEIGHT DATA' if ph is None else f'alignment t0 {ph["t0_board_s"]:.2f} s, rms to estimate {ph["rms_vs_estimate_m"]:.2f} m, min plant height per run '
+              + ' '.join(f'{x["axis"]} {x["min_height_m"]:.1f}' for x in ph['runs']) + ' m') + ('  VOID' if f['void'] else '  valid'))
     return 0
 
 
@@ -349,6 +395,10 @@ def cmd_gate(a):
                       f'board mean vs sim mean {fmt(None if vs is None else vs * 100, 1)} % {"PASS" if means else "FAIL"}   (sim error vs truth '
                       f'{[None if x is None else round(x * 100, 1) for x in srel]} %)')
                 ok_all &= each and means
+        void = [f['name'] for f in bf if f.get('void', True)]
+        if void:
+            print(f'  VOID flights (a run lower than {MIN_HEIGHT_M} m above ground): {void}')
+            ok_all = False
         verdicts[wave] = ok_all
         print(f'  wave {wave}: {"PASS" if ok_all else "FAIL"}')
     gate = bool(verdicts) and all(verdicts.values()) and set(verdicts) == {'doublet', 'chirp'}
