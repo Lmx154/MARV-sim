@@ -24,6 +24,8 @@ jobs:
         working-directory: MARV-sim
         run: |
           rustup toolchain install
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-numpy
           rustc -V
           python3 --version
           echo "firmware: $(git -C ../MARV-V2-firmware rev-parse --short HEAD)"
