@@ -535,29 +535,34 @@ struct World {
     batt_due_us: u64,
 }
 
+fn plant_and_backend(card: &Card, env: &Env, point: Option<Point>, start: Start) -> Result<(Plant, NativeBackend, Card), String> {
+    let plant_card = perturbed_card(card, point)?;
+    let mut plant = Plant::new(&plant_card, env)?;
+    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    let initial = Truth {
+        t_us: 0,
+        position_m: [0.0; 3],
+        velocity_mps: [0.0; 3],
+        attitude_quat: [1.0, 0.0, 0.0, 0.0],
+        rates_rads: [0.0; 3],
+        accel_mps2: [0.0; 3],
+        ang_accel_rad_per_s2: [0.0; 3],
+        on_ground: false,
+        settling: false,
+        reaction: Reaction::default(),
+    };
+    let backend = NativeBackend::with_start(&plant_card, initial, start)?.with_settle(0.08);
+    Ok((plant, backend, plant_card))
+}
+
 impl World {
     fn new(args: &Args) -> Result<World, String> {
         let join = |e: Vec<String>| e.join("\n");
         let card = Card::load(&args.card).map_err(join)?;
         let env = Env::load(&args.env).map_err(join)?;
-        let plant_card = perturbed_card(&card, args.point)?;
-        let mut plant = Plant::new(&plant_card, &env)?;
-        plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
-        let initial = Truth {
-            t_us: 0,
-            position_m: [0.0; 3],
-            velocity_mps: [0.0; 3],
-            attitude_quat: [1.0, 0.0, 0.0, 0.0],
-            rates_rads: [0.0; 3],
-            accel_mps2: [0.0; 3],
-            ang_accel_rad_per_s2: [0.0; 3],
-            on_ground: false,
-            settling: false,
-            reaction: Reaction::default(),
-        };
-        let backend = NativeBackend::with_start(&card, initial, Start::Ground { roll_pitch_rad: [0.0; 2], yaw_rad: 0.0 })?
-            .with_settle(0.08);
-        let imu = ImuModel::new("imu1", &card.imu1, &env, Rng::new(args.seed, 1))?;
+        let (plant, backend, plant_card) =
+            plant_and_backend(&card, &env, args.point, Start::Ground { roll_pitch_rad: [0.0; 2], yaw_rad: 0.0 })?;
+        let imu = ImuModel::new("imu1", &plant_card.imu1, &env, Rng::new(args.seed, 1))?;
         let slow = SlowSensors::new(&card, &env, 5, args.seed)?.with_outputs(true, true, true);
         let mean = env.wind_mean_ned.v.unwrap_or([0.0; 3]);
         let plant_drag_n_per_mps = card.drag_rotor_linear.v.unwrap_or(0.0);
@@ -1333,6 +1338,46 @@ mod tests {
                 prop.time_constant_down.v = Some(lag);
             }
             assert_eq!(perturbed_card(&card, Some(p)).unwrap(), run, "{text}");
+        }
+    }
+
+    fn env() -> Env {
+        Env::load(format!("{}/../env/default.toml", env!("CARGO_MANIFEST_DIR"))).expect("env")
+    }
+
+    fn fly(card: &Card, point: Option<Point>, steps: usize) -> Vec<Truth> {
+        let (mut plant, mut backend, _) = plant_and_backend(card, &env(), point, Start::Air).unwrap();
+        let mut truth = backend.step(&marv_sim::plant::Wrench { force_n: [0.0; 3], torque_nm: [0.0; 3] }, TICK_US).clone();
+        let mut out = Vec::new();
+        for _ in 0..steps {
+            let wrench = plant.step([1500, 1300, 1500, 1300], &truth, [0.0; 3], TICK_US);
+            truth = backend.step(&wrench, TICK_US).clone();
+            out.push(truth.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn point_inertia_reaches_the_backend_and_matches_the_marv_run_construction() {
+        let card = card();
+        let norm = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let base = fly(&card, None, 40);
+        let heavy = fly(&card, Some(Point::parse("1,1.25,-").unwrap()), 40);
+        let (a0, a1) = (norm(base[0].ang_accel_rad_per_s2), norm(heavy[0].ang_accel_rad_per_s2));
+        assert!(a0 > 1e-4, "no angular acceleration to compare: {a0}");
+        assert!((a1 / a0 - 0.8).abs() < 1e-3, "ratio {}", a1 / a0);
+
+        for text in ["1.1,0.9,0.04", "1,1.25,-"] {
+            let p = Point::parse(text).unwrap();
+            let mut run = card.clone();
+            let prop = &mut run.propulsion;
+            prop.thrust_coefficient.v = prop.thrust_coefficient.v.map(|k| k * p.kf_scale_ratio);
+            run.mass.inertia.v = run.mass.inertia.v.map(|j| j.map(|row| row.map(|x| x * p.inertia_scale_ratio)));
+            if let Some(lag) = p.lag_s {
+                prop.time_constant_up.v = Some(lag);
+                prop.time_constant_down.v = Some(lag);
+            }
+            assert_eq!(fly(&card, Some(p), 200), fly(&run, None, 200), "{text}");
         }
     }
 
