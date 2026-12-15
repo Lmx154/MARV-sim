@@ -1,0 +1,48 @@
+# Short back-and-forth steps (PN-3, plan.md, written before any synthesized gain existed): per axis the stick goes +0.5 for 0.4 s,
+# -0.5 for 0.4 s, then centre for 1.5 s; roll, pitch and yaw one after the other, same preamble and hover 2 s as steps.toml.
+# 0.4 s is longer than the 0.29 to 0.31 s rise time measured on 2026-12-14 and short enough that the tilt-estimate drift of Mahony
+# and ESKF1 (about 3 deg/s) stays near 1.2 deg and is cancelled by the opposite half. Used by tools/fit/compare_gains.py only, not by
+# tools/m2_suite.py. The engine needs a verdict: the stick-sign one is the only one that fits (the steps one expects 15 deg moves),
+# and its throttle mark is set so that it cannot fail, there is no throttle pulse here.
+[scenario]
+name = "steps-short"
+duration_s = 9.04
+
+[initial]
+position_ned_m = [0.0, 0.0, 0.0]
+velocity_ned_ms = [0.0, 0.0, 0.0]
+roll_pitch_yaw_deg = [0.0, 0.0, 0.0]
+rates_rads = [0.0, 0.0, 0.0]
+rotors = "hover"
+
+[rc]
+script = [
+  { t_s = 0.0,   roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.0, arm = false },  # preamble
+  { t_s = 0.020, roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.0, arm = true },
+  { t_s = 0.040, roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },
+  { t_s = 2.040, roll = 0.5,  pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },   # roll +0.5 for 0.4 s
+  { t_s = 2.440, roll = -0.5, pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },   # roll -0.5 for 0.4 s
+  { t_s = 2.840, roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },   # centre for 1.5 s
+  { t_s = 4.340, roll = 0.0,  pitch = 0.5,  yaw = 0.0,  throttle = 0.5, arm = true },   # pitch +0.5 for 0.4 s
+  { t_s = 4.740, roll = 0.0,  pitch = -0.5, yaw = 0.0,  throttle = 0.5, arm = true },
+  { t_s = 5.140, roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },
+  { t_s = 6.640, roll = 0.0,  pitch = 0.0,  yaw = 0.5,  throttle = 0.5, arm = true },   # yaw +0.5 for 0.4 s
+  { t_s = 7.040, roll = 0.0,  pitch = 0.0,  yaw = -0.5, throttle = 0.5, arm = true },
+  { t_s = 7.440, roll = 0.0,  pitch = 0.0,  yaw = 0.0,  throttle = 0.5, arm = true },   # centre until 8.94 s
+]
+
+[verdict]
+check = "stick_sign"
+pulses = [
+  { from_s = 2.040, to_s = 2.440, axis = "roll",  sense = 1 },
+  { from_s = 2.440, to_s = 2.840, axis = "roll",  sense = -1 },
+  { from_s = 4.340, to_s = 4.740, axis = "pitch", sense = -1 },
+  { from_s = 4.740, to_s = 5.140, axis = "pitch", sense = 1 },
+  { from_s = 6.640, to_s = 7.040, axis = "yaw",   sense = 1 },
+  { from_s = 7.040, to_s = 7.440, axis = "yaw",   sense = -1 },
+]
+min_move_deg = 2.0
+max_off_axis_ratio = 0.3333333333333333
+throttle_from_s = 1.0
+throttle_to_s = 1.3
+min_accel_rise_ms2 = -10.0
