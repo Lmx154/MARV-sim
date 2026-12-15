@@ -245,13 +245,13 @@ def run_one(job):
     return row
 
 
-def scenario_files(work, card, example):
+def scenario_files(work, card, example, plants=PLANTS):
     """(scenario name, plant) -> path of the file to fly: the file itself, or for Angle-mode scenarios a copy with the plant's hover throttle."""
     hover = ib.Hover(card, example, work)
     files, factors = {}, {}
     for sc in SCENARIOS:
         src = ROOT / sc['file']
-        for plant, point in PLANTS:
+        for plant, point in plants:
             if not sc['angle'] or point is None:
                 files[(sc['name'], plant)], factors[(sc['name'], plant)] = src, 1.0
                 continue
