@@ -1,13 +1,13 @@
 use fw_core::hil;
 use fw_core::rc::{Sticks, Switch3};
 use fw_core::sample::{BaroReading, GnssReading, MagReading};
-use marv_card::{Card, Env};
+use marv_card::{Card, Env, PlantCard};
 use marv_sim::payload::{Item, Payload};
 use marv_sim::rng::Rng;
 use marv_sim::scenario::Point;
 use marv_sim::sensors::ImuModel;
 use marv_sim::slow_sensors::SlowSensors;
-use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
+use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, Truth};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::termios::{FlushArg, SetArg, SpecialCharacterIndices, cfmakeraw, tcflush, tcgetattr, tcsetattr};
@@ -72,7 +72,7 @@ static ARM_WAITING: AtomicBool = AtomicBool::new(false);
 const USAGE: &str = "usage: marv-hil [--port /dev/serial/by-id/...-if02] [--card marv-card/marv.toml] [--env env/default.toml]
                 [--seed 1] [--gz 127.0.0.1:14660 | --no-gz] [--script <file>] [--no-reset] [--selftest]
                 [--rc virtual|none] [--settle <s>] [--payload-kg <kg>] [--thrust-gain <g>]
-                [--point <kf_scale>,<inertia_scale>,<lag_s or ->]
+                [--point <kf_scale>,<inertia_scale>,<lag_s or ->] [--plant-card <file>]
                 [--wind-mps <s>] [--wind-from-deg <d>] [--gust-mps <sd>]
 Virtual transmitter (stdin, or --script with `sleep <s>` lines): arm | arm_wait <s> | disarm | mode angle|alt|pos | mission on|off | exc on|off |
 thr <0..1> | stick <roll> <pitch> <yaw> (-1..1) | center | status | mute | quit. Rc frames start with the first such command.
@@ -90,7 +90,9 @@ negative for a lighter vehicle; the total must stay >= 0.5 kg. --thrust-gain <g>
 a scale on all four rotors' thrust. The card has no drag (placeholder 0), so while wind or gust is nonzero the rotors get 0.2 N/(m/s). --point <kf_scale>,<inertia_scale>,<lag_s or -> (as marv-run): thrust coefficient and inertia scales and one motor lag, each kept inside the card's range; not together with --thrust-gain. --wind-mps <s> (0..15), --wind-from-deg <d> (0..360, meteorological: 0 = from north,
 90 = from east), --gust-mps <sd> (0..5, horizontal gusts, first-order lag 2 s). Console, at any time and in both --rc modes,
 applied at the next plant step with the plant state unchanged: payload <kg> | thrust <g> | wind <mps> <from_deg> <gust_mps>.
-`hil: env | mass ...` is printed at start and after every change.
+`hil: env | mass ...` is printed at start and after every change. --plant-card <file> (as marv-run): records laid over the card
+for the plant and the sensors only, the board keeps its compiled card; `hil: plant card <name> sha256 <hex>` is printed at start
+and after the summary.
 Faults, console or script, at any time: torque <roll> <pitch> <yaw> <s>: a body-frame torque (N m, each -1..1) added to the plant
 for <s> seconds (0.001..10) of plant time, from the next plant step; a new torque replaces the one in force. radio off|on: only
 the Rc frames stop (the board sees its receiver go silent) and come back with the radio's present state. baro off|on: only the
@@ -104,6 +106,7 @@ const GCR: [u8; 16] = [
 struct Args {
     port: Option<PathBuf>,
     card: PathBuf,
+    plant_card: Option<PathBuf>,
     env: PathBuf,
     seed: u64,
     gz: Option<String>,
@@ -265,6 +268,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
     let mut a = Args {
         port: None,
         card: "marv-card/marv.toml".into(),
+        plant_card: None,
         env: "env/default.toml".into(),
         seed: 1,
         gz: Some("127.0.0.1:14660".into()),
@@ -285,6 +289,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
         match k.as_str() {
             "--port" => a.port = Some(v()?.into()),
             "--card" => a.card = v()?.into(),
+            "--plant-card" => a.plant_card = Some(v()?.into()),
             "--env" => a.env = v()?.into(),
             "--seed" => a.seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--gz" => a.gz = Some(v()?),
@@ -589,12 +594,13 @@ struct World {
     batt_due_us: u64,
     torque_nm: [f64; 3],
     torque_until_us: Option<u64>,
+    plant_card: Option<PlantCard>,
 }
 
 fn plant_and_backend(card: &Card, env: &Env, point: Option<Point>, start: Start) -> Result<(Plant, NativeBackend, Card), String> {
     let plant_card = perturbed_card(card, point)?;
     let mut plant = Plant::new(&plant_card, env)?;
-    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    plant.set_motor_model(MotorModel::of_card(&plant_card)?);
     let initial = Truth {
         t_us: 0,
         position_m: [0.0; 3],
@@ -612,9 +618,18 @@ fn plant_and_backend(card: &Card, env: &Env, point: Option<Point>, start: Start)
 }
 
 impl World {
+    fn print_plant_card(&self) {
+        if let Some(p) = &self.plant_card {
+            println!("hil: plant card {} sha256 {}", p.name, p.sha256);
+        }
+    }
+
     fn new(args: &Args) -> Result<World, String> {
         let join = |e: Vec<String>| e.join("\n");
-        let card = Card::load(&args.card).map_err(join)?;
+        let card = match &args.plant_card {
+            Some(p) => Card::load_with_plant(&args.card, p).map_err(join)?,
+            None => Card::load(&args.card).map_err(join)?,
+        };
         let env = Env::load(&args.env).map_err(join)?;
         let (plant, backend, plant_card) =
             plant_and_backend(&card, &env, args.point, Start::Ground { roll_pitch_rad: [0.0; 2], yaw_rad: 0.0 })?;
@@ -661,6 +676,7 @@ impl World {
             batt_due_us: 0,
             torque_nm: [0.0; 3],
             torque_until_us: None,
+            plant_card: card.plant.clone(),
         };
         world.push_ambient();
         Ok(world)
@@ -1174,6 +1190,7 @@ fn run(args: &Args) -> Result<(), String> {
     println!("hil: {} open, board is the clock master", path.display());
     let world = World::new(args)?;
     println!("{}", world.ambient.line());
+    world.print_plant_card();
     let gz = match &args.gz {
         Some(a) => Some((UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp: {e}"))?, a.clone())),
         None => None,
@@ -1191,6 +1208,7 @@ fn run(args: &Args) -> Result<(), String> {
     let started = Instant::now();
     let outcome = drive(&mut session, args, gz.as_ref());
     summary(&mut session, started.elapsed());
+    session.world.print_plant_card();
     outcome
 }
 

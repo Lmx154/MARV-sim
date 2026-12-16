@@ -43,7 +43,13 @@ fn setup(args: &[String]) -> Setup {
     let nominal = Card::load(&card_path).unwrap_or_else(|e| die(&format!("{card_path}: {e:?}")));
     let env = Env::load(&env_path).unwrap_or_else(|e| die(&format!("{env_path}: {e:?}")));
     let scenario = Scenario::load(&scenario_path).unwrap_or_else(|e| die(&e));
-    let mut plant_card = nominal.clone();
+    let mut plant_card = match value("--plant-card") {
+        Some(p) => Card::load_with_plant(&card_path, &p).unwrap_or_else(|e| die(&format!("{p}: {e:?}"))),
+        None => nominal.clone(),
+    };
+    if let Some(p) = &plant_card.plant {
+        println!("plant card {} sha256 {}", p.name, p.sha256);
+    }
     scenario.payload.apply(&mut plant_card).unwrap_or_else(|e| die(&e));
     if let Some(text) = value("--point") {
         Point::parse(&text).unwrap_or_else(|e| die(&e)).apply(&mut plant_card);
@@ -123,7 +129,7 @@ fn open_loop(s: &Setup, base: [u16; 4], step: [u16; 4], t0_us: u64) -> (Vec<Samp
     let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
     let topend = TOPEND.load(std::sync::atomic::Ordering::Relaxed);
     if topend {
-        plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+        plant.set_motor_model(MotorModel::of_card(&s.plant_card).unwrap_or_else(|e| die(&e)));
         plant.set_rest_voltage(Some(16.0));
     }
     let volts = if topend { plant.pack_v() } else { None };
@@ -181,6 +187,10 @@ fn line_speed(card: &Card, level: f64) -> f64 {
 }
 
 fn motor_speed(card: &Card, level: f64, volts_v: f64) -> f64 {
+    if let MotorModel::Balance(b) = MotorModel::of_card(card).unwrap_or_else(|e| die(&e)) {
+        let drive = 1.0 + 4.0 * b.speed_square_meas * (b.level_volt_gain_meas * level * volts_v.max(0.0) - b.offset_rads);
+        return ((drive.max(0.0).sqrt() - 1.0) / (2.0 * b.speed_square_meas)).max(0.0);
+    }
     let t = TopEnd::default();
     let w = if level <= t.knee_level_count {
         line_speed(card, level)
@@ -209,7 +219,7 @@ fn response(s: &Setup, args: &[String]) {
     }
     let after_v = volts.get(1).copied().unwrap_or(volts[0]);
     let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
-    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    plant.set_motor_model(MotorModel::of_card(&s.plant_card).unwrap_or_else(|e| die(&e)));
     let mut worst = 0.0f64;
     for level in (50u16..1400).step_by(7) {
         let (a, b) = (plant.speed_for_rads(level, Some(volts[0])), motor_speed(&s.plant_card, f64::from(level), volts[0]));
@@ -357,7 +367,7 @@ fn hover_at(s: &Setup, level: u16, from_us: u64, to_us: u64) -> [f64; 5] {
     let mid_us = (from_us + to_us) / 2;
     let truth = truth_at_rest();
     let mut plant = Plant::new(&s.plant_card, &s.env).unwrap_or_else(|e| die(&e));
-    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    plant.set_motor_model(MotorModel::of_card(&s.plant_card).unwrap_or_else(|e| die(&e)));
     plant.set_rotor_speeds([(mass * gravity / (4.0 * k_true)).sqrt(); 4]);
     let mut at = [0.0; 5];
     for k in 0..to_us / TICK_US {
@@ -416,6 +426,6 @@ fn main() {
             let level = args.iter().position(|a| a == "--level").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u16>().ok());
             hover(&s, num("--from-s"), num("--to-s"), level);
         }
-        _ => die("usage: blind_truth pulse|hover|response|steps --scenario <file> [--point kf,inertia,lag] [--from-s a --to-s b]"),
+        _ => die("usage: blind_truth pulse|hover|response|steps --scenario <file> [--point kf,inertia,lag] [--plant-card <file>] [--from-s a --to-s b]"),
     }
 }

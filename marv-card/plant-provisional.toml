@@ -1,0 +1,21 @@
+# Provisional plant card (W1, 2026-12-16): laid over marv.toml for the simulator's plant, sensors and environment only
+# (marv-run, marv-sitl, marv-hil, blind_truth: --plant-card marv-card/plant-provisional.toml). The firmware's compiled card
+# constants come from marv.toml alone and do not change. Only what differs from marv.toml is here.
+
+[plant]
+name = "provisional-20261216"
+schema = 1
+
+[mass]
+mass = { v = 0.992, unit = "kg", tag = "derived", range = [0.992, 1.025], src = "INFERRED FROM LOGS, the owner's words: the weight as flown was left blank on 2026-12-16, 'if blank, use 992 g tagged as inferred from logs' (the card has no inferred tag, so derived). 992 g is the owner's scale note of 2026-12-08 as the W1 packet gives it (the note itself was not found in MARV-V2-firmware-notes; scenarios/heavy-rig-992.toml and the HIL payload 0.078 kg over the card's 0.914 kg use the same 0.992 kg). Logs: apparent mass 0.999 to 1.025 kg in the December logs 197, 207, 254, 261 = mean thrust from ESC speeds with the card's thrust coefficient 4.04e-6 / mean vertical acceleration (MARV-V2-firmware-notes/motor-curve-20261215/hover2.txt); mass and thrust coefficient are not separable without a scale or a thrust stand. range: the scale value to the largest apparent mass." }
+
+# Steady motor balance: level_volt_gain x level x pack volts = w + speed_square x w^2 + offset, w the rotor speed (the positive
+# root). It replaces the card line and the top-end curve in the plant; the card's line still feeds the firmware's allocator.
+[motor_curve]
+level_volt_gain = { v = 0.11183654, unit = "rad/s per (level V)", tag = "measured", src = "tools/fit/motor_curve.py (form balance) on logs 314, 344, 349, 316, 281, 286, 197, 207, 254, 261: 6982723 steady ESC rows (rows as tools/fit/fit_motor_pack.py rows(), four motors pooled), rms 12.4 rad/s; the form was chosen by MARV-V2-firmware-notes/w1-card/form-rule.txt before fitting (fit on November, judged on December: rms 12.35 rad/s, local slope error 0.054 per level at 450..700; quadratic 13.03 and 0.090, saturating 12.58 and 0.079). Top anchor, an equality: 2126 rad/s at level 2000 and 16.8 V, the vendor table (the card's propulsion.max_rotor_speed src), so this value = (2126 + speed_square x 2126^2 + offset) / (2000 x 16.8). OBSERVED for levels 111..915 and pack volts 12.00..16.62 V (level_observed_*, volts_observed_*); EXTRAPOLATED outside them: above level 915 only the vendor point stands behind it. Per motor, measured / curve 0.991, 1.007, 1.022, 0.998 (lines 0..3): the motors differ by up to 3 %, the plant has one curve." }
+speed_square = { v = 3.6618584e-4, unit = "1/(rad/s)", tag = "measured", src = "the same fit as motor_curve.level_volt_gain (MARV-V2-firmware-notes/w1-card/final-fit.json); EXTRAPOLATED outside the observed levels and volts" }
+offset = { v = -23.406933, unit = "rad/s", tag = "measured", src = "the same fit as motor_curve.level_volt_gain (MARV-V2-firmware-notes/w1-card/final-fit.json); EXTRAPOLATED outside the observed levels and volts" }
+level_observed_min = { v = 111, unit = "level", tag = "measured", src = "lowest level of the rows fitted: armed idle (idle_level 111) on the ground, 382480 rows at 100..120; levels 120..400 are sparse (41819 rows), 400..900 dense, 900..915 41 rows (motor_curve.py on the ten logs)" }
+level_observed_max = { v = 915, unit = "level", tag = "measured", src = "highest level of the rows fitted (41 rows at 900..915: log 314 28, log 197 13); 5-95 % of all rows 111..644, of the rows above idle 479..646" }
+volts_observed_min = { v = 12.00, unit = "V", tag = "measured", src = "lowest pack volts of the rows fitted, the 12 V cut of rows(): 34048 rows below 13.5 V (log 254 33401, log 286 647), at levels 521 and above (median about 680); 5 % of rows 14.46 V" }
+volts_observed_max = { v = 16.62, unit = "V", tag = "measured", src = "highest pack volts of the rows fitted (BAT.Volt interpolated to the ESC rows); 95 % of rows 16.12 V" }

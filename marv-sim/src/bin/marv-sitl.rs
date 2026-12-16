@@ -23,7 +23,7 @@ use marv_card::{Card, Env};
 use marv_sim::rng::Rng;
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::slow_sensors::SlowSensors;
-use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
+use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, Truth};
 use mavlink_device::dialect::{
     ATTITUDE_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType, HIGHRES_IMU_DATA, HOME_POSITION_DATA,
     HighresImuUpdatedFlags, MISSION_ACK_DATA, MISSION_COUNT_DATA, MISSION_ITEM_INT_DATA, MISSION_REQUEST_INT_DATA,
@@ -52,7 +52,9 @@ const POSE_PERIOD: Duration = Duration::from_micros(16_667);
 const GPS_STALE_US: u64 = 2_000_000;
 
 const USAGE: &str = "usage: marv-sitl [--card marv-card/marv.toml] [--env env/default.toml] [--seed 1] [--settle <s, 20>]
-                  [--tcp 127.0.0.1:5760] [--gz 127.0.0.1:14660 | --no-gz] [--script <file>]
+                  [--tcp 127.0.0.1:5760] [--gz 127.0.0.1:14660 | --no-gz] [--script <file>] [--plant-card <file>]
+--plant-card <file> (as marv-run): records laid over the card for the plant and the sensors only, the flight code keeps the
+compiled card; `sitl: plant card <name> sha256 <hex>` is printed at start.
 Console (stdin, or --script with `sleep <s>` lines): arm | disarm | mode angle|alt|pos | mission on|off | thr <0..1> |
 stick <roll> <pitch> <yaw> (-1..1) | center (sticks 0, throttle 0.5 = hold height in alt/pos) | status | quit";
 
@@ -80,6 +82,7 @@ type BoardMix = SteerMix<'static, RING>;
 
 struct Args {
     card: PathBuf,
+    plant_card: Option<PathBuf>,
     env: PathBuf,
     seed: u64,
     settle_s: f64,
@@ -91,6 +94,7 @@ struct Args {
 fn parse_args() -> Result<Option<Args>, String> {
     let mut a = Args {
         card: "marv-card/marv.toml".into(),
+        plant_card: None,
         env: "env/default.toml".into(),
         seed: 1,
         settle_s: 20.0,
@@ -103,6 +107,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         let mut v = || it.next().ok_or(format!("{k} needs a value"));
         match k.as_str() {
             "--card" => a.card = v()?.into(),
+            "--plant-card" => a.plant_card = Some(v()?.into()),
             "--env" => a.env = v()?.into(),
             "--seed" => a.seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--settle" => a.settle_s = v()?.parse().map_err(|e| format!("--settle: {e}"))?,
@@ -545,9 +550,16 @@ fn run(args: Args) -> Result<(), String> {
     if marv_card::CARD_SHA256 != card.sha256 {
         return Err(format!("card {} is not the card compiled into the firmware constants; rebuild", args.card.display()));
     }
+    let card = match &args.plant_card {
+        Some(p) => Card::load_with_plant(&args.card, p).map_err(join)?,
+        None => card,
+    };
+    if let Some(p) = &card.plant {
+        println!("sitl: plant card {} sha256 {}", p.name, p.sha256);
+    }
     let env = Env::load(&args.env).map_err(join)?;
     let mut plant = Plant::new(&card, &env)?;
-    plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+    plant.set_motor_model(MotorModel::of_card(&card)?);
     let initial = Truth {
         t_us: 0,
         position_m: [0.0; 3],

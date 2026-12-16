@@ -14,6 +14,7 @@ pub struct Wrench {
 pub enum MotorModel {
     Linear,
     TopEnd(TopEnd),
+    Balance(Balance),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +24,28 @@ pub struct TopEnd {
     pub curvature_meas: f64,
     pub ref_v: f64,
     pub volt_exponent_ratio: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Balance {
+    pub level_volt_gain_meas: f64,
+    pub speed_square_meas: f64,
+    pub offset_rads: f64,
+    pub unloaded_v: f64,
+}
+
+impl MotorModel {
+    pub fn of_card(card: &Card) -> Result<MotorModel, String> {
+        let Some(c) = &card.motor_curve else {
+            return Ok(MotorModel::TopEnd(TopEnd::default()));
+        };
+        Ok(MotorModel::Balance(Balance {
+            level_volt_gain_meas: need(&c.level_volt_gain, "motor_curve.level_volt_gain")?,
+            speed_square_meas: need(&c.speed_square, "motor_curve.speed_square")?,
+            offset_rads: need(&c.offset, "motor_curve.offset")?,
+            unloaded_v: need(&card.battery_voltage, "battery.voltage")?,
+        }))
+    }
 }
 
 impl Default for TopEnd {
@@ -105,7 +128,7 @@ impl Plant {
 
     pub fn set_motor_model(&mut self, model: MotorModel) {
         self.model = model;
-        if matches!(model, MotorModel::TopEnd(_)) && self.pack.is_none() {
+        if matches!(model, MotorModel::TopEnd(_) | MotorModel::Balance(_)) && self.pack.is_none() {
             self.pack = Some(Pack::new(PackParams::default(), 1.0));
         }
     }
@@ -213,6 +236,11 @@ impl Plant {
                 };
                 let scale = volts_v.map_or(1.0, |v| (v.max(0.0) / t.ref_v).powf(t.volt_exponent_ratio));
                 w * scale
+            }
+            MotorModel::Balance(b) => {
+                let volts = volts_v.map_or(b.unloaded_v, |v| v.max(0.0));
+                let drive = 1.0 + 4.0 * b.speed_square_meas * (b.level_volt_gain_meas * level * volts - b.offset_rads);
+                ((drive.max(0.0).sqrt() - 1.0) / (2.0 * b.speed_square_meas)).max(0.0)
             }
         }
     }

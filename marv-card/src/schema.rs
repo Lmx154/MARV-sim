@@ -150,7 +150,27 @@ pub struct Card {
     pub compass: CompassProfile,
     pub gnss: GnssProfile,
     pub sha256: String,
+    pub motor_curve: Option<MotorCurve>,
+    pub plant: Option<PlantCard>,
     open: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotorCurve {
+    pub level_volt_gain: Record<f64>,
+    pub speed_square: Record<f64>,
+    pub offset: Record<f64>,
+    pub level_observed_min: Record<f64>,
+    pub level_observed_max: Record<f64>,
+    pub volts_observed_min: Record<f64>,
+    pub volts_observed_max: Record<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlantCard {
+    pub name: String,
+    pub schema: i64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +193,15 @@ pub struct Env {
 
 const CARD_EXEMPT: [&str; 4] = ["card", "motors", "cad_export", "rotor_spin_cad"];
 const ENV_EXEMPT: [&str; 1] = ["env"];
+const CURVE_KEYS: [&str; 7] = [
+    "level_volt_gain",
+    "speed_square",
+    "offset",
+    "level_observed_min",
+    "level_observed_max",
+    "volts_observed_min",
+    "volts_observed_max",
+];
 const POSITIONS: [&str; 4] = ["front_right", "rear_right", "front_left", "rear_left"];
 const EMPTY_REGION: &str = "generated region is empty: run CAD:tools/make_card.py";
 
@@ -747,16 +776,94 @@ impl Card {
     }
 
     pub fn parse(text: &str) -> Result<Card, Vec<String>> {
-        let root = parse_toml(text)?;
+        Card::from_root(&parse_toml(text)?, text)
+    }
+
+    pub fn load_with_plant(path: impl AsRef<Path>, plant: impl AsRef<Path>) -> Result<Card, Vec<String>> {
+        let read = |p: &Path| {
+            std::fs::read_to_string(p).map_err(|e| vec![format!("{}: cannot read: {e}", p.display())])
+        };
+        Card::parse_with_plant(&read(path.as_ref())?, &read(plant.as_ref())?)
+    }
+
+    pub fn parse_with_plant(text: &str, plant: &str) -> Result<Card, Vec<String>> {
+        let mut root = parse_toml(text)?;
+        let over = parse_toml(plant)?;
         let mut errs = Vec::new();
         let mut open = Vec::new();
-        walk(&root, &CARD_EXEMPT, &mut errs, &mut open);
+        walk(&over, &["plant"], &mut errs, &mut open);
+        let name = str_at(&over, "plant", "name", &mut errs);
+        let schema = int(&over, "plant", "schema", &mut errs);
+        if let Some(t) = over.get("plant").and_then(Value::as_table) {
+            for k in t.keys().filter(|k| *k != "name" && *k != "schema") {
+                errs.push(format!("plant card: plant.{k} is not name or schema"));
+            }
+        }
+        for (table_name, val) in &over {
+            if table_name == "plant" || table_name == "motor_curve" {
+                continue;
+            }
+            match (root.get_mut(table_name).and_then(Value::as_table_mut), val.as_table()) {
+                (Some(base), Some(table)) if !CARD_EXEMPT.contains(&table_name.as_str()) => {
+                    for (key, record) in table {
+                        if base.contains_key(key) {
+                            base.insert(key.clone(), record.clone());
+                        } else {
+                            errs.push(format!("plant card: {table_name}.{key} is not in the card"));
+                        }
+                    }
+                }
+                _ => errs.push(format!("plant card: [{table_name}] cannot be overlaid")),
+            }
+        }
+        let curve = match over.get("motor_curve").and_then(Value::as_table) {
+            None if over.contains_key("motor_curve") => {
+                errs.push("plant card: motor_curve must be a table of records".into());
+                None
+            }
+            None => None,
+            Some(t) => {
+                for k in t.keys().filter(|k| !CURVE_KEYS.contains(&k.as_str())) {
+                    errs.push(format!("plant card: motor_curve.{k} is unknown"));
+                }
+                let c = |k: &str, e: &mut Vec<String>| rec::<f64>(&over, "motor_curve", k, e);
+                (|| {
+                    Some(MotorCurve {
+                        level_volt_gain: c("level_volt_gain", &mut errs)?,
+                        speed_square: c("speed_square", &mut errs)?,
+                        offset: c("offset", &mut errs)?,
+                        level_observed_min: c("level_observed_min", &mut errs)?,
+                        level_observed_max: c("level_observed_max", &mut errs)?,
+                        volts_observed_min: c("volts_observed_min", &mut errs)?,
+                        volts_observed_max: c("volts_observed_max", &mut errs)?,
+                    })
+                })()
+            }
+        };
+        let errs = dedupe(errs);
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        let mut card = Card::from_root(&root, text)?;
+        card.motor_curve = curve;
+        card.plant = Some(PlantCard {
+            name: name.unwrap_or_default(),
+            schema: schema.unwrap_or_default(),
+            sha256: sha256_hex(plant.as_bytes()),
+        });
+        Ok(card)
+    }
 
-        let name = str_at(&root, "card", "name", &mut errs);
-        let schema = int(&root, "card", "schema", &mut errs);
-        let motors = parse_motors(&root, &mut errs);
+    fn from_root(root: &Table, text: &str) -> Result<Card, Vec<String>> {
+        let mut errs = Vec::new();
+        let mut open = Vec::new();
+        walk(root, &CARD_EXEMPT, &mut errs, &mut open);
 
-        let p = |k: &str, errs: &mut Vec<String>| rec::<f64>(&root, "propulsion", k, errs);
+        let name = str_at(root, "card", "name", &mut errs);
+        let schema = int(root, "card", "schema", &mut errs);
+        let motors = parse_motors(root, &mut errs);
+
+        let p = |k: &str, errs: &mut Vec<String>| rec::<f64>(root, "propulsion", k, errs);
         let propulsion = (|| {
             Some(Propulsion {
                 thrust_coefficient: p("thrust_coefficient", &mut errs)?,
@@ -770,14 +877,14 @@ impl Card {
                 speed_at_level_min: p("speed_at_level_min", &mut errs)?,
             })
         })();
-        let drag_body = rec::<[f64; 3]>(&root, "drag", "body", &mut errs);
-        let drag_rotor_linear = rec::<f64>(&root, "drag", "rotor_linear", &mut errs);
-        let battery_voltage = rec::<f64>(&root, "battery", "voltage", &mut errs);
-        let imu1 = imu_profile(&root, "imu1", &mut errs);
-        let imu2 = imu_profile(&root, "imu2", &mut errs);
-        let baro = baro_profile(&root, &mut errs);
-        let compass = compass_profile(&root, &mut errs);
-        let gnss = gnss_profile(&root, &mut errs);
+        let drag_body = rec::<[f64; 3]>(root, "drag", "body", &mut errs);
+        let drag_rotor_linear = rec::<f64>(root, "drag", "rotor_linear", &mut errs);
+        let battery_voltage = rec::<f64>(root, "battery", "voltage", &mut errs);
+        let imu1 = imu_profile(root, "imu1", &mut errs);
+        let imu2 = imu_profile(root, "imu2", &mut errs);
+        let baro = baro_profile(root, &mut errs);
+        let compass = compass_profile(root, &mut errs);
+        let gnss = gnss_profile(root, &mut errs);
 
         let region = region_hash(text);
         let empty = region.as_ref().is_err_and(|e| e == EMPTY_REGION);
@@ -785,23 +892,23 @@ impl Card {
         let cad_export = (|| {
             let e = &mut gen_errs;
             Some(CadExport {
-                file: str_at(&root, "cad_export", "file", e)?,
-                sha256: str_at(&root, "cad_export", "sha256", e)?,
-                cad_commit: str_at(&root, "cad_export", "cad_commit", e)?,
-                configuration: str_at(&root, "cad_export", "configuration", e)?,
-                measured_share_item_pct: float(&root, "cad_export", "measured_share_item_pct", e)?,
-                region_sha256: str_at(&root, "cad_export", "region_sha256", e)?,
+                file: str_at(root, "cad_export", "file", e)?,
+                sha256: str_at(root, "cad_export", "sha256", e)?,
+                cad_commit: str_at(root, "cad_export", "cad_commit", e)?,
+                configuration: str_at(root, "cad_export", "configuration", e)?,
+                measured_share_item_pct: float(root, "cad_export", "measured_share_item_pct", e)?,
+                region_sha256: str_at(root, "cad_export", "region_sha256", e)?,
             })
         })();
         let mass = (|| {
             Some(Mass {
-                mass: rec(&root, "mass", "mass", &mut gen_errs)?,
-                com_in_cad: rec(&root, "mass", "com_in_cad", &mut gen_errs)?,
-                inertia: rec(&root, "mass", "inertia", &mut gen_errs)?,
+                mass: rec(root, "mass", "mass", &mut gen_errs)?,
+                com_in_cad: rec(root, "mass", "com_in_cad", &mut gen_errs)?,
+                inertia: rec(root, "mass", "inertia", &mut gen_errs)?,
             })
         })();
         let rotor_position = (|| {
-            let r = |k: &str, e: &mut Vec<String>| rec::<[f64; 3]>(&root, "rotor_position", k, e);
+            let r = |k: &str, e: &mut Vec<String>| rec::<[f64; 3]>(root, "rotor_position", k, e);
             Some(RotorPositions {
                 front_right: r("front_right", &mut gen_errs)?,
                 rear_right: r("rear_right", &mut gen_errs)?,
@@ -809,7 +916,7 @@ impl Card {
                 rear_left: r("rear_left", &mut gen_errs)?,
             })
         })();
-        check_spin_cad(&root, &motors, &mut gen_errs);
+        check_spin_cad(root, &motors, &mut gen_errs);
         if let (Some(m), Some(rp)) = (&mass, &rotor_position) {
             check_frame(rp, m, &mut gen_errs);
         }
@@ -847,6 +954,8 @@ impl Card {
                 compass: compass?,
                 gnss: gnss?,
                 sha256: sha256_hex(text.as_bytes()),
+                motor_curve: None,
+                plant: None,
                 open,
             })
         })()
@@ -1230,5 +1339,48 @@ gust_sd = { v = 0.0, unit = "m/s", tag = "placeholder", range = "ask", src = "fa
         assert!(has(&errs, "home override: origin.height is not in the environment file"), "{errs:?}");
         let errs = Env::parse_with_home(ENV, "[env]\nname = \"x\"\n").unwrap_err();
         assert!(has(&errs, "home override: [env] cannot be overridden"), "{errs:?}");
+    }
+
+    #[test]
+    fn plant_card_overlays_records_keeps_the_card_sha_and_refuses_unknown_keys() {
+        let text = hashed(CARD);
+        let curve = "[motor_curve]\n".to_string()
+            + &["level_volt_gain", "speed_square", "offset", "level_observed_min", "level_observed_max", "volts_observed_min", "volts_observed_max"]
+                .iter()
+                .enumerate()
+                .map(|(i, k)| format!("{k} = {{ v = {}.5, unit = \"u\", tag = \"measured\", src = \"fake\" }}\n", i + 1))
+                .collect::<String>();
+        let plant = "[plant]\nname = \"P\"\nschema = 1\n[mass]\nmass = { v = 2.0, unit = \"kg\", tag = \"derived\", src = \"fake\" }\n\
+                     [baro]\nlatency = { v = 0.5, unit = \"s\", tag = \"measured\", src = \"fake\" }\n"
+            .to_string()
+            + &curve;
+        let base = Card::parse(&text).unwrap();
+        let card = Card::parse_with_plant(&text, &plant).unwrap();
+        assert_eq!(base.motor_curve, None);
+        assert_eq!(base.plant, None);
+        assert_eq!(card.sha256, base.sha256);
+        assert_eq!(card.mass.mass.v, Some(2.0));
+        assert_eq!(card.mass.mass.tag, Tag::Derived);
+        assert_eq!(card.baro.latency.v, Some(0.5));
+        assert_eq!(card.propulsion, base.propulsion);
+        let c = card.motor_curve.clone().unwrap();
+        assert_eq!((c.level_volt_gain.v, c.offset.v, c.volts_observed_max.v), (Some(1.5), Some(3.5), Some(7.5)));
+        let p = card.plant.clone().unwrap();
+        assert_eq!((p.name.as_str(), p.schema, p.sha256), ("P", 1, sha256_hex(plant.as_bytes())));
+        let only_mass = "[plant]\nname = \"M\"\nschema = 1\n[mass]\nmass = { v = 2.0, unit = \"kg\", tag = \"derived\", src = \"fake\" }\n";
+        assert_eq!(Card::parse_with_plant(&text, only_mass).unwrap().motor_curve, None);
+        for (bad, needle) in [
+            (plant.replace("[baro]\nlatency", "[baro]\nlatancy"), "plant card: baro.latancy is not in the card"),
+            (plant.replace("offset = ", "offsett = "), "plant card: motor_curve.offsett is unknown"),
+            (plant.replace("offset = ", "# "), "motor_curve.offset: missing"),
+            (plant.clone() + "[motors]\nsrc = \"x\"\n", "plant card: [motors] cannot be overlaid"),
+            (plant.clone() + "[rotor]\nx = { v = 1.0, unit = \"m\", tag = \"measured\", src = \"fake\" }\n", "plant card: [rotor] cannot be overlaid"),
+            (plant.replace("name = \"P\"\n", "name = \"P\"\nwho = \"x\"\n"), "plant card: plant.who is not name or schema"),
+            (plant.replace("name = \"P\"\n", ""), "plant.name: missing"),
+            (plant.replace("tag = \"derived\"", "tag = \"inferred\""), "mass.mass: tag must be one of"),
+        ] {
+            let errs = Card::parse_with_plant(&text, &bad).unwrap_err();
+            assert!(has(&errs, needle), "{needle}: {errs:?}");
+        }
     }
 }

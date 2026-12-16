@@ -35,7 +35,7 @@ use marv_sim::scenario::{Air, Cell, GnssJump, Ground, MagFaultKind, Map, MotorTh
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
 use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo_m};
 use marv_sim::verdict::{Adoption, Check, ExcStep, Sample, Trace, excite_line, excite_runs, judge};
-use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, TopEnd, Truth};
+use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, Truth};
 use std::cell::{Cell as StdCell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -80,12 +80,18 @@ const STREAM_IMU1: u64 = 1;
 const STREAM_IMU2: u64 = 2;
 
 const USAGE: &str = "usage: marv-run --card <marv.toml> --env <env.toml> --seed <u64> --scenario <file> --out <file.BIN> \
-[--point <kf_scale>,<inertia_scale>,<lag_s or ->] [--home <env/home.local.toml>] [--params <file>]
+[--point <kf_scale>,<inertia_scale>,<lag_s or ->] [--home <env/home.local.toml>] [--params <file>] [--plant-card <file>]
        marv-run --card <marv.toml> --env <env.toml> [--seed <u64>] --spread <file> --out-dir <dir> \
-[--only <cell>] [--logs fail|all] [--home <env/home.local.toml>] [--params <file>]
---params <file>: the ground station's parameter file (NAME,VALUE per line, # comments); the 14 ATC_* gains in it reach the flight
-step through Flight::set_gains before arming, as on the board; others are ignored, missing gains keep their defaults; a gain
-out of range or not a number stops the run; the summary lists the gains that differ from Tuning::DEFAULT.
+[--only <cell>] [--logs fail|all] [--home <env/home.local.toml>] [--params <file>] [--plant-card <file>]
+--params <file>: the ground station's parameter file (NAME,VALUE per line, # comments; the board's tab-separated export
+NAME VALUE f32|i32 too); the 21 gains in it reach the flight step through Flight::set_gains before arming, as on the board;
+when it holds any of the nine HOV_* and PILOT_THR_MAX_G names, those (the others at their defaults) go through
+fw_settings::hover::settings and Flight::set_hover_settings as the board does at start-up, in place of the scenario's hover
+seed; others are ignored, missing gains keep their defaults; a gain or hover value out of range or not a number stops the
+run; the summary lists the gains that differ from Tuning::DEFAULT and the hover settings in force.
+--plant-card <file>: records laid over the card for the plant, the sensors and the environment side only (the flight code keeps
+the compiled card); [plant] name and schema, any record of the card, and [motor_curve] (the plant's motor curve in place of
+the top-end curve); an unknown key stops the run; the log header and the summary name it and its sha256.
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
@@ -110,6 +116,8 @@ static GDN_SIM_ORIGIN: std::sync::OnceLock<Origin> = std::sync::OnceLock::new();
 
 static PARAM_GAINS: std::sync::OnceLock<Gains> = std::sync::OnceLock::new();
 
+static PARAM_HOVER: std::sync::OnceLock<fw_settings::hover::Values> = std::sync::OnceLock::new();
+
 fn parse_param_file(text: &str) -> Result<Vec<(String, f64)>, String> {
     let mut entries = Vec::new();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -132,6 +140,10 @@ fn parse_param_file(text: &str) -> Result<Vec<(String, f64)>, String> {
         if rest.is_empty() {
             return Err(at(format!("no value for {name}")));
         }
+        let rest = match rest.rsplit_once(char::is_whitespace) {
+            Some((value, "f32" | "i32")) => value.trim_end(),
+            _ => rest,
+        };
         match rest.parse::<f64>() {
             Ok(value) if value.is_finite() => entries.push((name.to_owned(), value)),
             _ => return Err(at(format!("{rest} is not a number"))),
@@ -153,6 +165,33 @@ fn gains_from_param_file(text: &str) -> Result<Gains, String> {
     Ok(g)
 }
 
+fn hover_from_param_file(text: &str) -> Result<Option<fw_settings::hover::Values>, String> {
+    use fw_settings::hover::{TABLE, Values};
+    use mavlink_device::ParamValue;
+    let mut values: Values = core::array::from_fn(|k| Some(TABLE[k].default));
+    let mut any = false;
+    for (name, number) in parse_param_file(text)? {
+        let Some(k) = TABLE.iter().position(|d| d.name == name) else { continue };
+        let def = &TABLE[k];
+        let v = match def.default {
+            ParamValue::I32(_) if number.fract() == 0.0 && number.abs() <= f64::from(i32::MAX) => ParamValue::I32(number as i32),
+            ParamValue::I32(_) => return Err(format!("{name}: {number} is not a whole number")),
+            ParamValue::F32(_) => ParamValue::F32(number as f32),
+        };
+        let inside = match (v, def.min, def.max) {
+            (ParamValue::I32(x), ParamValue::I32(lo), ParamValue::I32(hi)) => (lo..=hi).contains(&x),
+            (ParamValue::F32(x), ParamValue::F32(lo), ParamValue::F32(hi)) => x.is_finite() && (lo..=hi).contains(&x),
+            _ => false,
+        };
+        if !inside {
+            return Err(format!("{name}: {number} is outside {:?} to {:?}", def.min, def.max));
+        }
+        values[k] = Some(v);
+        any = true;
+    }
+    Ok(any.then_some(values))
+}
+
 fn vertical_filter(t: &Tuning) -> Result<Eskf, String> {
     Eskf::with_gps_vd(t).map_err(|e| format!("Eskf (vertical): {e:?}"))
 }
@@ -162,6 +201,12 @@ fn parm_in_force(name: &str, scenario: &Scenario) -> Option<f32> {
     use fw_settings::{flight, hover};
     if let (Some(g), Some(i)) = (PARAM_GAINS.get(), GAIN_NAMES.iter().position(|n| *n == name)) {
         return Some(g.values_any[i]);
+    }
+    if let (Some(v), Some(k)) = (PARAM_HOVER.get(), fw_settings::hover::TABLE.iter().position(|d| d.name == name)) {
+        return v[k].map(|x| match x {
+            mavlink_device::ParamValue::I32(i) => i as f32,
+            mavlink_device::ParamValue::F32(f) => f,
+        });
     }
     let seeded = scenario.hover_ref_n.map(|r| r as f32).filter(|r| r.to_bits() != Settings::DEFAULT.ref_n.to_bits());
     match name {
@@ -187,6 +232,13 @@ fn apply_param_gains<E: Estimator, C: Controller, A: Allocator>(mut flight: Flig
 
 fn apply_hover<E: Estimator, C: Controller, A: Allocator>(mut flight: Flight<E, C, A>, scenario: &Scenario) -> Result<Flight<E, C, A>, String> {
     use fw_flight::hover_ref::{Settings, Source};
+    if let Some(v) = PARAM_HOVER.get() {
+        let (s, _) = fw_settings::hover::settings(v);
+        if !flight.set_hover_settings(s) {
+            return Err(format!("--params: Flight::set_hover_settings refused {s:?}"));
+        }
+        return Ok(flight);
+    }
     if let Some(r) = scenario.hover_ref_n
         && !flight.set_hover_settings(Settings { ref_n: r as f32, source: Source::Seed, ..Settings::DEFAULT })
     {
@@ -208,6 +260,7 @@ static TUNING_OVERRIDE: std::sync::Mutex<Vec<(String, f32)>> = std::sync::Mutex:
 
 struct Args {
     card: PathBuf,
+    plant_card: Option<PathBuf>,
     env: PathBuf,
     home: Option<PathBuf>,
     seed: Option<u64>,
@@ -283,6 +336,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     let (mut card, mut env, mut scenario, mut seed, mut out) = (None, None, None, None, None);
     let (mut point, mut spread, mut out_dir) = (None, None, None);
     let (mut only, mut logs, mut home) = (None, None, None);
+    let mut plant_card = None;
     let mut shadow = None;
     let (mut estimator, mut preroll) = (None, None);
     let mut windows = Vec::new();
@@ -306,6 +360,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--card" => card = Some(PathBuf::from(value)),
             "--env" => env = Some(PathBuf::from(value)),
             "--home" => home = Some(PathBuf::from(value)),
+            "--plant-card" => plant_card = Some(PathBuf::from(value)),
             "--scenario" => scenario = Some(PathBuf::from(value)),
             "--seed" => seed = Some(value.parse::<u64>().map_err(|_| format!("--seed: {value} is not a u64"))?),
             "--out" => out = Some(PathBuf::from(value)),
@@ -320,6 +375,9 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                 let text = std::fs::read_to_string(value).map_err(|e| format!("--params {value}: {e}"))?;
                 let g = gains_from_param_file(&text).map_err(|e| format!("--params {value}: {e}"))?;
                 let _ = PARAM_GAINS.set(g);
+                if let Some(h) = hover_from_param_file(&text).map_err(|e| format!("--params {value}: {e}"))? {
+                    let _ = PARAM_HOVER.set(h);
+                }
             }
             "--noaid-sigma" => {
                 let v = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or(format!("--noaid-sigma: {value} is not a positive number"))?;
@@ -420,6 +478,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
         preroll,
         windows,
         card: card.ok_or("--card is required")?,
+        plant_card,
         env: env.ok_or("--env is required")?,
         home,
         shadow,
@@ -2322,7 +2381,7 @@ struct Run<'a> {
 }
 
 #[allow(clippy::too_many_arguments, reason = "one run takes the card, the environment, the scenario and each per-cell option of the campaign grid as its own argument")]
-fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option<Point>, cell: Option<&Run>, out: &Path,
+fn run_one(card: &Card, sim: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option<Point>, cell: Option<&Run>, out: &Path,
     keep: bool, shadow: Option<ShadowKind>, steer_cfg: Option<SteerCfg>, preroll: Option<u64>, windows: &[(u64, u64)]) -> Result<Outcome, String> {
     let (map, air, ground) = cell.map_or((Map::default(), Air::default(), Ground::default()), |r| (r.map, r.air, r.ground));
     let sloped;
@@ -2346,10 +2405,10 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
         }
         _ => scenario,
     };
-    let plant_card = plant_card(card, point, &map, &air, &scenario.payload)?;
+    let plant_card = plant_card(sim, point, &map, &air, &scenario.payload)?;
     let mut plant = Plant::new(&plant_card, env)?;
     if !flag(&LINEAR_MOTOR) {
-        plant.set_motor_model(MotorModel::TopEnd(TopEnd::default()));
+        plant.set_motor_model(MotorModel::of_card(&plant_card)?);
     }
     if scenario.rotors == Rotors::Hover {
         plant.set_rotor_speeds([hover_speed(&plant_card, env)?; 4]);
@@ -2376,7 +2435,7 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
     }
     let imu1 = ImuModel::new("imu1", &imu1_profile, env, Rng::new(seed, STREAM_IMU1))?;
     let imu2 = ImuModel::new("imu2", &plant_card.imu2, env, Rng::new(seed, STREAM_IMU2))?;
-    let slow = SlowSensors::new(card, env, scenario.gnss_rate_hz, seed)?
+    let slow = SlowSensors::new(sim, env, scenario.gnss_rate_hz, seed)?
         .with_outputs(scenario.mag_expected, scenario.gnss_velocity, scenario.baro_motion);
     let slow = match scenario.gnss_latency_s {
         Some(l) => slow.with_gnss_latency_s(l),
@@ -2394,6 +2453,9 @@ fn run_one(card: &Card, env: &Env, scenario: &Scenario, seed: u64, point: Option
     log.msg(0, &format!("marv-sim {}", env!("CARGO_PKG_VERSION")));
     log.msg(0, &firmware_text());
     log.msg(0, &format!("card sha256 {}", &card.sha256[..16]));
+    if let Some(p) = &sim.plant {
+        log.msg(0, &format!("plant card {} sha256 {}", p.name, &p.sha256[..16]));
+    }
     log.msg(0, &format!("scenario {}", scenario.name));
     log.msg(0, &format!("seed {}", seed));
     if let Some(n) = preroll {
@@ -2530,6 +2592,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
         let same = |set: Option<f64>, card: Option<f64>| set.is_none_or(|x| Some(x) == card);
         let same3 = |set: Option<[f64; 3]>, card: Option<[f64; 3]>| set.is_none_or(|x| Some(x) == card);
         trace.nominal = scenario.payload.is_empty()
+            && sim.plant.is_none()
             && point.is_none_or(|q| q.kf_scale_ratio == 1.0 && q.inertia_scale_ratio == 1.0 && q.lag_s.is_none())
             && same(map.speed_at_level_min_rads, card.propulsion.speed_at_level_min.v)
             && same(air.drag_rotor_linear_meas, card.drag_rotor_linear.v)
@@ -2600,6 +2663,13 @@ vh_ms {:.4} vz_ms {:.4}",
         if kept { format!("log           {}", out.display()) } else { "log           not kept (every check passed)".to_string() },
     ];
     summary.extend(gains_line);
+    summary.extend(sim.plant.as_ref().map(|p| format!("plant card    {} sha256 {}", p.name, p.sha256)));
+    summary.extend(PARAM_HOVER.get().map(|v| {
+        let (s, note) = fw_settings::hover::settings(v);
+        format!("hover         from --params: ref {} N ({}), learn {}, bounds {}..{} N, PILOT_THR_MAX_G {}, compiled card hash {}{}",
+            s.ref_n, s.source.text(), s.learn, s.min_n, s.max_n, s.pilot_thrust_max_g, fw_flight::hover_ref::card_hash(),
+            note.map_or(String::new(), |n| format!("; {n}")))
+    }));
     if let Some(x) = scenario.excite {
         let (runs, refusals) = excite_runs(&trace);
         let wave = if x.wave == fw_flight::excite::WAVE_CHIRP { "chirp" } else { "doublet" };
@@ -2735,6 +2805,10 @@ fn go(args: &Args) -> Result<bool, Failure> {
         )
         .into());
     }
+    let sim = match &args.plant_card {
+        Some(p) => Card::load_with_plant(&args.card, p).map_err(join)?,
+        None => card.clone(),
+    };
     let env = match &args.home {
         None => Env::load(&args.env).map_err(join)?,
         Some(home) => {
@@ -2749,7 +2823,7 @@ fn go(args: &Args) -> Result<bool, Failure> {
             if args.preroll.is_some() {
                 preroll_ok(&scenario).map_err(Failure::Usage)?;
             }
-            let o = run_one(&card, &env, &scenario, seed, *point, None, out, true, args.shadow, args.steer, args.preroll, &args.windows)?;
+            let o = run_one(&card, &sim, &env, &scenario, seed, *point, None, out, true, args.shadow, args.steer, args.preroll, &args.windows)?;
             for line in o.summary.iter().chain(&o.notes).chain(&o.shadow).chain(&o.steer).chain(&o.hands_off) {
                 println!("{line}");
             }
@@ -2781,6 +2855,9 @@ fn go(args: &Args) -> Result<bool, Failure> {
                     return Err(format!("--only {name}: no such cell in {}", spread_file.display()).into());
                 }
             }
+            if let Some(p) = &sim.plant {
+                println!("plant card  {} sha256 {}", p.name, p.sha256);
+            }
             for (i, p) in spread.points.iter().enumerate() {
                 println!("P{i}  {}", p.text());
             }
@@ -2807,7 +2884,7 @@ fn go(args: &Args) -> Result<bool, Failure> {
                 };
                 let out = out_dir.join(format!("{}.BIN", cell.name));
                 let keep = only.is_some() || *logs == Logs::All;
-                let o = run_one(&card, &env, &scenarios[cell.scenario], cell.seed, Some(spread.points[cell.point]),
+                let o = run_one(&card, &sim, &env, &scenarios[cell.scenario], cell.seed, Some(spread.points[cell.point]),
                     Some(&run), &out, keep, args.shadow, args.steer, args.preroll, &args.windows)?;
                 if only.is_some() {
                     for line in o.summary.iter().chain(&o.notes) {
