@@ -244,6 +244,8 @@ def report(d):
             row.append('%d:%.0f%s' % (L, speed_rads(d, L, v), tag))
         lines.append('  %.1f V  %s' % (v, '  '.join(row)))
     lines.append('  * extrapolated (outside the observed level or volts range)')
+    if len(d['src']) == 1:
+        lines.append('a fit on one log alone reads the slope about 8 % low, so use hover_slope for a single flight')
     return '\n'.join(lines)
 
 
