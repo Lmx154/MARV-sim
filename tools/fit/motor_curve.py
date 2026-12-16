@@ -3,10 +3,14 @@
   python3 -I tools/fit/motor_curve.py <logs...>            # final fit of FORM on the logs given, and its report
   python3 -I tools/fit/motor_curve.py --form F <logs...>   # the same with form F (quadratic, balance, saturating)
   python3 -I tools/fit/motor_curve.py --select             # the form study: fit on November, judge on December
+  python3 -I tools/fit/motor_curve.py --hover-slope <logs...>  # hover_slope() of each log
 
   import motor_curve; d = motor_curve.fit([paths]); print(motor_curve.report(d)); motor_curve.speed_rads(d, level, volts)
+  motor_curve.hover_slope(path) -> dict(level, volts, slope, spread, lag_s, rows)
 
-Rows: steady rows as fit_motor_pack.rows() selects them. The vendor point (2126 rad/s at level 2000, 16.8 V) is an equality
+Rows (form-rule.txt, amendment 1): the commanded level through a first-order lag whose time constant is chosen per log
+(20..100 ms, least residual of a smooth surface), every armed row with pack > 12 V and rotor > 300 rad/s. steady_rows() keeps
+the old selection of fit_motor_pack.rows() for comparison. The vendor point (2126 rad/s at level 2000, 16.8 V) is an equality
 constraint in every form; outside the observed level and volts ranges the curve is extrapolated. The rule that chose FORM is
 MARV-V2-firmware-notes/w1-card/form-rule.txt. Needs numpy and scipy.
 """
@@ -17,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.optimize import least_squares
+from scipy.signal import lfilter
 import dflog
 
 K = 2 * np.pi / 60 / 7
@@ -32,6 +37,8 @@ START = {'quadratic': (1.2, -1e-4, 0.8), 'balance': (5e-4, 0.0), 'saturating': (
 LOWER = {'quadratic': (-np.inf, -np.inf, 0.0), 'balance': (1e-9, -np.inf), 'saturating': (-np.inf, 1.0, 0.0)}
 FORM = 'balance'
 WINDOWS = (450, 500, 550, 600, 650)
+TAUS = np.round(np.arange(0.020, 0.1001, 0.005), 3)
+AIRBORNE_RADS = 300.0
 
 
 def steady_rows(p):
@@ -55,8 +62,60 @@ def steady_rows(p):
     return np.concatenate(out)
 
 
-def load(paths):
-    return np.concatenate([steady_rows(p) for p in paths])
+def lag_rows(p):
+    """(motor, lagged level, rad/s, pack volts) rows of every airborne armed ESC row, and the lag in s chosen for this log."""
+    o = dflog.arrays(p, {'MOT', 'ESC', 'BAT'})
+    m, e, b = o['MOT'], o['ESC'], o['BAT']
+    tm = m['TimeUS'] / 1e6
+    C = np.stack([m['C%d' % k] for k in range(4)], 1).astype(float)
+    te = e['TimeUS'] / 1e6
+    E = np.stack([e['E%d' % k] for k in range(4)], 1).astype(float) * K
+    V = np.interp(te, b['TimeUS'] / 1e6, b['Volt'])
+    j = np.clip(np.searchsorted(tm, te), 0, len(tm) - 1)
+    base = (m['Arm'][j] == 1) & (V > 12)
+    dt = float(np.median(np.diff(tm)))
+    pick = [np.where(base & (E[:, k] > AIRBORNE_RADS))[0] for k in range(4)]
+    n = sum(len(x) for x in pick)
+    sub = np.sort(np.random.default_rng(1).choice(n, min(n, 200000), replace=False))
+    best = None
+    for tau in TAUS:
+        a = 1 - np.exp(-dt / tau)
+        F = lfilter([a], [1, -(1 - a)], C, axis=0, zi=((1 - a) * C[0])[None, :])[0]
+        R = np.concatenate([np.stack([np.full(len(ix), k), F[j[ix], k], E[ix, k], V[ix]], 1) for k, ix in enumerate(pick)])
+        S = R[sub]
+        X = np.stack([(S[:, 0] == k).astype(float) for k in range(4)] + [S[:, 1], S[:, 1] ** 2, S[:, 1] * S[:, 3], S[:, 3]], 1)
+        res = S[:, 2] - X @ np.linalg.lstsq(X, S[:, 2], rcond=None)[0]
+        rms = float(np.sqrt(np.mean(res ** 2)))
+        if best is None or rms < best[0]:
+            best = (rms, float(tau), R)
+    return best[2], best[1]
+
+
+def load(paths, lags=None):
+    out = []
+    for p in paths:
+        R, tau = lag_rows(p)
+        out.append(R)
+        if lags is not None:
+            lags[os.path.basename(p)] = tau
+    return np.concatenate(out)
+
+
+def hover_slope(path):
+    """Local slope dw/dlevel at this log's median airborne level, from the lag-corrected rows within +-50 levels; spread is
+    max - min of the four motors' own slopes."""
+    R, tau = lag_rows(path)
+    Lh = float(np.median(R[:, 1]))
+    W = R[np.abs(R[:, 1] - Lh) <= 50]
+    k, L, w, V = W.T
+    Lm, Vm = L.mean(), V.mean()
+
+    def beta(mask, motors):
+        X = np.stack([(k[mask] == i).astype(float) for i in motors] + [L[mask] - Lm, V[mask] - Vm], 1)
+        return float(np.linalg.lstsq(X, w[mask], rcond=None)[0][-2])
+    per = [beta(k == i, [i]) for i in range(4) if (k == i).sum() > 100]
+    return {'level': Lh, 'volts': float(np.median(W[:, 3])), 'slope': beta(np.ones(len(k), bool), range(4)),
+            'spread': float(max(per) - min(per)) if per else float('nan'), 'per_motor': per, 'lag_s': tau, 'rows': int(len(W))}
 
 
 def full(form, x, anchor=True):
@@ -146,7 +205,8 @@ def fit(paths, form=None):
     """Final fit of `form` (default FORM) on the logs `paths`: a dict with form, params, level_range, volt_range, rows,
     rms_rads, per_motor, src, anchor, monotonic, idle_rads."""
     form = form or FORM
-    R = load(paths)
+    lags = {}
+    R = load(paths, lags)
     q = solve(form, R)
     res = curve(form, q, R[:, 1], R[:, 3]) - R[:, 2]
     per = []
@@ -159,13 +219,14 @@ def fit(paths, form=None):
     return {'form': form, 'params': {k: float(v) for k, v in q.items()}, 'level_range': pct(R[:, 1]),
             'volt_range': pct(R[:, 3]), 'rows': int(len(R)), 'rms_rads': float(np.sqrt(np.mean(res ** 2))), 'per_motor': per,
             'src': [os.path.basename(p) for p in paths], 'anchor': [VENDOR_L, VENDOR_V, VENDOR_W], 'monotonic': ok,
-            'idle_rads': idle}
+            'idle_rads': idle, 'lag_s': lags}
 
 
 def report(d):
     lr, vr = d['level_range'], d['volt_range']
     lines = ['form %s  params %s' % (d['form'], ', '.join('%s=%.6g' % kv for kv in d['params'].items())),
              'logs %s  rows %d  rms %.1f rad/s' % (' '.join(d['src']), d['rows'], d['rms_rads']),
+             'lag per log (s): %s' % ', '.join('%s %.3f' % kv for kv in d['lag_s'].items()),
              'level observed: 5-95 %% %.0f..%.0f, min-max %.0f..%.0f' % (*lr['p5_p95'], *lr['min_max']),
              'pack volts observed: 5-95 %% %.2f..%.2f, min-max %.2f..%.2f' % (*vr['p5_p95'], *vr['min_max']),
              'top anchor (equality): %.0f rad/s at level %.0f, %.1f V (vendor point)' % (d['anchor'][2], d['anchor'][0], d['anchor'][1]),
@@ -187,9 +248,10 @@ def report(d):
 
 
 def select():
-    nov, dec = load(NOV), load(DEC)
+    lags = {}
+    nov, dec = load(NOV, lags), load(DEC, lags)
     allr = np.concatenate([nov, dec])
-    print('November rows %d, December rows %d' % (len(nov), len(dec)))
+    print('November rows %d, December rows %d; lag per log (s) %s' % (len(nov), len(dec), lags))
     res = {}
     for form in FORMS:
         for anchor in (True, False):
@@ -220,6 +282,9 @@ if __name__ == '__main__':
     args = sys.argv[1:]
     if args == ['--select']:
         select()
+    elif args[:1] == ['--hover-slope'] and len(args) > 1:
+        for p in args[1:]:
+            print(p, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in hover_slope(p).items()})
     elif args[:1] == ['--form'] and len(args) > 2:
         print(report(fit(args[2:], args[1])))
     elif args and not args[0].startswith('--'):
