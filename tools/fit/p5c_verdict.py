@@ -182,7 +182,9 @@ class Flights:
                 pass
         h = self.hover.factor(plant, self.base[wave])
         scen = self.work / 'scen' / f'{wave}-{plant["name"]}.toml'
-        scen.write_text(ib.scenario_text(self.scen[wave], plant, h['factor'] if (plant['name'] != 'nominal' or self.plant_card) else 1.0))
+        tmp = scen.with_name(f'{scen.stem}.{seed}.tmp')
+        tmp.write_text(ib.scenario_text(self.scen[wave], plant, h['factor'] if (plant['name'] != 'nominal' or self.plant_card) else 1.0))
+        os.replace(tmp, scen)
         raw = self.work / 'raw' / f'{wave}-{plant["name"]}-{seed}.BIN'
         cmd = [str(self.bin), '--card', str(ROOT / 'marv-card/marv.toml'), '--env', str(ROOT / 'env/default.toml'), '--seed', str(seed), '--scenario', str(scen),
                '--out', str(raw), '--estimator', 'eskf3', '--controller', 'pid', '--preroll', '2.0', '--params', str(self.params)]
