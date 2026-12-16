@@ -587,6 +587,7 @@ def run(path, ctx):
             y27 = [c for c in cells if c['set'] == sname and c['wave'] == w and c['quantity'] == 'tau_plus_Td.yaw' and c['N'] == 8]
             if y27:
                 L.append(f'    {w} yaw tau+Td against 2.7 ms as well (printed, N=8): ' + ', '.join(f'{c["plant"]} {c["hits_2p7ms"]}/{c["n"]}' for c in y27[:8]))
+    L.append('  Doublet g, known limit: with no disturbance at all these simulated flights already read it 11 to 14 % off on thrust-0.7 and payload-heavy-rig (control zero, 2026-12-16), so a doublet FAIL on g there is not evidence about the vehicle. The chirp has no such error.')
     L.append('  Yesterday\'s P5-C FAIL (real segments with the owner\'s stick moves, all 8 plants) stays on record. Limits are those of PN-8 and PN-5; none was changed.')
     ctx['json']['p5c'] = dict(final={f'{s}|{N}': v for (s, N), v in final.items()}, summary={f'{s}|{w}|{N}': v for (s, w, N), v in summary.items()},
                               windows={s: {w: len(v[0]) for w, v in d.items()} for s, d in sets.items()},
