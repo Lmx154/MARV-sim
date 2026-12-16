@@ -30,10 +30,11 @@ use marv_card::{Card, Env};
 use marv_sim::log::Log;
 use marv_sim::payload::Payload;
 use marv_sim::pilot::{Ending, Pilot, PilotView};
+use marv_sim::disturb::{Disturb, DisturbCard};
 use marv_sim::rng::Rng;
 use marv_sim::scenario::{Air, Cell, GnssJump, Ground, MagFaultKind, Map, MotorThrust, Point, Push, RcRow, Rotors, Scenario, Spread, ThrustGain, WindStep};
 use marv_sim::sensors::{IMU_PERIOD_US, ImuModel};
-use marv_sim::slow_sensors::{Origin, SlowSensors, geo_from_ned, ned_from_geo_m};
+use marv_sim::slow_sensors::{BARO_PERIOD_US, Origin, SlowSensors, geo_from_ned, ned_from_geo_m};
 use marv_sim::verdict::{Adoption, Check, ExcStep, Sample, Trace, excite_line, excite_runs, judge};
 use marv_sim::{Backend, MotorModel, NativeBackend, Plant, Reaction, Start, Truth};
 use std::cell::{Cell as StdCell, RefCell};
@@ -50,6 +51,10 @@ const MOTOR_POLES: i32 = 14;
 static NO_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static X_INF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LINEAR_MOTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOG_NAV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISTURB: std::sync::OnceLock<(DisturbCard, String)> = std::sync::OnceLock::new();
+static BARO_REPLAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static DUMP_CSV: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static CONTROLLER: std::sync::OnceLock<CtlKind> = std::sync::OnceLock::new();
 static INDI_MODEL_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static INDI_MODEL_ENTRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -92,6 +97,14 @@ run; the summary lists the gains that differ from Tuning::DEFAULT and the hover 
 --plant-card <file>: records laid over the card for the plant, the sensors and the environment side only (the flight code keeps
 the compiled card); [plant] name and schema, any record of the card, and [motor_curve] (the plant's motor curve in place of
 the top-end curve); an unknown key stops the run; the log header and the summary name it and its sha256.
+--disturb <file>: disturbances for the plant and the baro, each section optional and off when absent, every value a record
+{ v, unit, tag, src }: [disturb] name, schema 1; [gust] sd_ne (m/s), time_constant_ne (s), mean_ned (m/s): a first-order
+Gauss-Markov wind per horizontal axis plus a mean, added to the scenario's wind (the rotor drag acts on ground velocity minus
+wind); [vertical] sd (m/s^2), time_constant (s): a Gauss-Markov acceleration along NED down, applied as mass x it;
+[baro_air] coefficient (m/(m/s)), mean_window (s): baro height error = coefficient x (horizontal air speed minus its mean over
+the window), airborne only. --baro-replay <csv>: t_us,error_m rows added to the baro height at each baro sample (the last row
+at or before it). --dump-csv <prefix>: <prefix>.baro.csv, .gnss.csv and .baroterm.csv of the samples the flight code gets.
+--log-nav: an NKF1 row (instance 0, the flight step's nav state) with every logged step block.
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
 reports it, and --preroll <seconds> (air-start scenarios only, not a ground start: that has its own ground phase; the
@@ -349,6 +362,7 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--no-heartbeat" => Some(&NO_HEARTBEAT),
             "--x-inf" => Some(&X_INF),
             "--linear-motor" => Some(&LINEAR_MOTOR),
+            "--log-nav" => Some(&LOG_NAV),
             _ => None,
         };
         if let Some(sw) = switch {
@@ -361,6 +375,18 @@ fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             "--env" => env = Some(PathBuf::from(value)),
             "--home" => home = Some(PathBuf::from(value)),
             "--plant-card" => plant_card = Some(PathBuf::from(value)),
+            "--disturb" => {
+                let text = std::fs::read_to_string(value).map_err(|e| format!("--disturb {value}: {e}"))?;
+                let c = DisturbCard::parse(&text).map_err(|e| format!("--disturb {value}: {e}"))?;
+                let _ = DISTURB.set((c, value.clone()));
+            }
+            "--baro-replay" => {
+                let text = std::fs::read_to_string(value).map_err(|e| format!("--baro-replay {value}: {e}"))?;
+                let _ = BARO_REPLAY.set(text);
+            }
+            "--dump-csv" => {
+                let _ = DUMP_CSV.set(PathBuf::from(value));
+            }
             "--scenario" => scenario = Some(PathBuf::from(value)),
             "--seed" => seed = Some(value.parse::<u64>().map_err(|_| format!("--seed: {value} is not a u64"))?),
             "--out" => out = Some(PathBuf::from(value)),
@@ -1387,6 +1413,41 @@ struct World {
     imu2: ImuModel,
     slow: SlowSensors,
     wind_ned_mps: [f64; 3],
+    disturb: Option<Disturb>,
+    mass: f64,
+    origin_alt: f64,
+    wind_now: [f64; 3],
+    dump: Option<[String; 3]>,
+}
+
+fn disturb_baro(world: &mut World, truth: &Truth, baro: Option<&mut fw_core::sample::BaroSample>) {
+    let (Some(d), Some(b)) = (world.disturb.as_mut(), baro) else { return };
+    if !d.baro_active() {
+        return;
+    }
+    let w = world.wind_now;
+    let air = (truth.velocity_mps[0] - w[0]).hypot(truth.velocity_mps[1] - w[1]);
+    let e = d.baro_error_m(b.t_us, air, !truth.on_ground);
+    let h = world.origin_alt - truth.position_m[2];
+    let dp = world.slow.baro.isa_pa(h + e) - world.slow.baro.isa_pa(h);
+    b.reading.pressure_pa += dp as f32;
+    if let Some(dump) = world.dump.as_mut() {
+        dump[2].push_str(&format!("{},{},{}\n", b.t_us, e, air));
+    }
+}
+
+fn dump_rows(world: &mut World, truth: &Truth, baro: Option<&fw_core::sample::BaroSample>, gnss: Option<&fw_core::sample::GnssSample>) {
+    let Some(dump) = world.dump.as_mut() else { return };
+    let (p, v) = (truth.position_m, truth.velocity_mps);
+    if let Some(b) = baro {
+        dump[0].push_str(&format!("{},{},{},{},{}\n", truth.t_us, b.t_us, b.reading.pressure_pa, b.reading.temperature_c, p[2]));
+    }
+    if let Some(g) = gnss {
+        let r = &g.reading;
+        let vel = r.vel_ned_mm_s.unwrap_or([i32::MIN; 3]);
+        dump[1].push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", truth.t_us, g.t_us, r.lat_e7.unwrap_or(0), r.lon_e7.unwrap_or(0),
+            r.alt_mm.unwrap_or(0), vel[0], vel[1], vel[2], p[0], p[1], p[2], v[0], v[1], v[2]));
+    }
 }
 
 fn row_at(script: &[RcRow], t_us: u64) -> RcRow {
@@ -1671,6 +1732,12 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 wind[k] += delta[k];
             }
         }
+        let mut down_n = 0.0;
+        if let Some(d) = world.disturb.as_mut() {
+            wind = d.wind_ned_mps(wind, TICK_US as f64 * 1e-6);
+            down_n = world.mass * d.down_accel_mps2(TICK_US as f64 * 1e-6);
+        }
+        world.wind_now = wind;
         let gain = scenario.thrust_gain.map_or(1.0, |ThrustGain { from_us: a, to_us: b, from_ratio: g0, to_ratio: g1 }| g0 + (g1 - g0) * ((now.clamp(a, b) - a) as f64 / (b - a) as f64));
         if scenario.thrust_gain.is_some() {
             for line in 0..4 {
@@ -1695,6 +1762,13 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 wrench.torque_nm[i] += d.torque_nm[i];
             }
         }
+        if down_n != 0.0 {
+            let rot = marv_sim::math::rot_matrix_norm(world.backend.truth().attitude_quat);
+            let fb = marv_sim::math::mat_t_vec_any(&rot, [0.0, 0.0, down_n]);
+            for (f, b) in wrench.force_n.iter_mut().zip(fb) {
+                *f += b;
+            }
+        }
         let was_on_ground = world.backend.truth().on_ground;
         let truth = world.backend.step(&wrench, TICK_US).clone();
         ran += 1;
@@ -1710,7 +1784,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
         if truth.t_us.is_multiple_of(IMU_PERIOD_US) {
             let s1 = world.imu1.sample(&truth);
             let s2 = world.imu2.sample(&truth);
-            let (baro, mag, gnss) = world.slow.take();
+            let (mut baro, mag, gnss) = world.slow.take();
+            disturb_baro(world, &truth, baro.as_mut());
+            dump_rows(world, &truth, baro.as_ref(), gnss.as_ref());
             let sensors = Sensors { imu1: s1, imu2: Some(s2), baro, mag, gnss, external: None };
             let mut sensors_f = sensors;
             sensors_f.imu1.t_us += off;
@@ -1864,6 +1940,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
             log.rotors(truth.t_us, levels, world.plant.rotor_speeds_rads());
             if due.block {
                 log.step(&out);
+                if flag(&LOG_NAV) {
+                    log.nav(&out.nav, out.t_us);
+                }
             }
             if due.esc {
                 let seen = erpm_in.map(|l| l.map(|(e, t)| (e, t.saturating_sub(off))));
@@ -2505,7 +2584,23 @@ every row's time is scenario time (the flight code's clock was scenario time + {
             _ => tuning.psc_velz_i_per_s2 = *v,
         }
     }
-    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_mps: wind };
+    let disturb = match (DISTURB.get(), BARO_REPLAY.get()) {
+        (None, None) => None,
+        (c, r) => {
+            let empty = DisturbCard { name: "replay only".into(), gust: None, vertical: None, baro_air: None };
+            let d = Disturb::new(c.map_or(&empty, |c| &c.0), seed, BARO_PERIOD_US as f64 * 1e-6);
+            let d = match r {
+                Some(text) => d.with_replay(text)?,
+                None => d,
+            };
+            log.msg(0, &format!("disturb {} ({}){}", d.name, c.map_or("-", |c| c.1.as_str()), if r.is_some() { ", baro replay" } else { "" }));
+            Some(d)
+        }
+    };
+    let mass = plant_card.mass.mass.v.ok_or("mass.mass is \"ask\"")?;
+    let origin_alt = env.origin_altitude.v.ok_or("origin.altitude is \"ask\"")?;
+    let dump = DUMP_CSV.get().map(|_| [String::new(), String::new(), String::new()]);
+    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_mps: wind, disturb, mass, origin_alt, wind_now: wind, dump };
     let mut shadow: Option<Box<dyn Slot>> = match shadow {
         None => None,
         Some(ShadowKind::MahonyBaro) => Some(Box::new(Shadow::new(&tuning))),
@@ -2579,6 +2674,14 @@ every row's time is scenario time (the flight code's clock was scenario time + {
         }
     };
 
+    if let (Some(prefix), Some(d)) = (DUMP_CSV.get(), &world.dump) {
+        let name = cell.map_or(format!("{}-seed{seed}", scenario.name), |r| r.cell.name.clone());
+        let heads = ["t_us,st_us,press,temp,tru_d", "t_us,st_us,lat,lon,alt_mm,vn,ve,vd,tn,te,td,tvn,tve,tvd", "t_us,error_m,airspeed_mps"];
+        for ((ext, head), body) in ["baro", "gnss", "baroterm"].iter().zip(heads).zip(d) {
+            let path = PathBuf::from(format!("{}-{name}.{ext}.csv", prefix.display()));
+            std::fs::write(&path, format!("{head}\n{body}")).map_err(|e| format!("--dump-csv {}: {e}", path.display()))?;
+        }
+    }
     trace.weight_n = plant_card.mass.mass.v.unwrap_or(f64::NAN) * env.gravity.v.unwrap_or(f64::NAN);
     trace.thrust_scale_ratio = point.map_or(1.0, |p| p.kf_scale_ratio)
         * scenario.thrust_gain.map_or(1.0, |ThrustGain { from_ratio: g0, to_ratio: g1, .. }| if g0 == g1 { g0 } else { f64::NAN });

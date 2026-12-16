@@ -177,6 +177,20 @@ impl Log {
         self.append(&buf, n);
     }
 
+    pub fn nav(&mut self, nav: &fw_flight::gnc::NavState, t_us: u64) {
+        let v = &nav.valid;
+        let bits = u8::from(v.tilt)
+            | u8::from(v.heading) << 1
+            | u8::from(v.rates) << 2
+            | u8::from(v.velocity_ne) << 3
+            | u8::from(v.velocity_d) << 4
+            | u8::from(v.position_ne) << 5
+            | u8::from(v.position_d) << 6;
+        let mut buf = [0u8; 128];
+        let n = dflog::encode_nkf1(&mut buf, t_us, 0, nav.attitude_quat, nav.velocity_mps, nav.position_m, bits);
+        self.append(&buf, n);
+    }
+
     pub fn spn(&mut self, out: &StepOut) {
         let mut buf = [0u8; 64];
         let n = encode_spn(out, &mut buf);

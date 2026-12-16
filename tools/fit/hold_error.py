@@ -72,7 +72,7 @@ def trailing(viol, sec):
     return (c[np.arange(n) + 1] - c[lo]) > 0
 
 
-def grid(path):
+def grid(path, air_start=None):
     """The log on a 50 Hz grid: estimate and setpoint, thrust demand, armed, sticks, effective mode."""
     d = dflog.arrays(str(path), only=RECORDS)
     for need in ('DMD', 'MOT', 'RCS', 'MODE', 'SPN'):
@@ -116,7 +116,7 @@ def grid(path):
     mo = d['MODE']
     ix = np.searchsorted(mo['TimeUS'] / 1e6, tg, side='right') - 1
     g['mode'] = np.where(ix >= 0, mo['Eff'][np.clip(ix, 0, None)], 0).astype(int)
-    g['air_start'] = 'TRU' in d and 'NKF1' not in d
+    g['air_start'] = ('TRU' in d and 'NKF1' not in d) if air_start is None else air_start
     return g
 
 
@@ -216,11 +216,13 @@ def summarise(segs, mode, rule, source):
     return row
 
 
-def hold_stats(path):
+def hold_stats(path, air_start=None):
     """One dict per (mode, rule) of RULES: mode (3 Position, 2 Altitude), mode_name, rule, source ('estimate' or 'truth'), seconds kept, runs,
     horizontal_rms and height_rms (m), horizontal_peak_hz and height_peak_hz (top Welch peak, None when no stretch has 20 s),
-    thrust_sd_n (N), and more (p95, means, the stretches' times). Raises ValueError when the log cannot give a hold error."""
-    g = grid(path)
+    thrust_sd_n (N), and more (p95, means, the stretches' times). Raises ValueError when the log cannot give a hold error.
+    air_start: None = a simulator log without NKF1 (marv-run without --log-nav); True for a marv-run --log-nav log (an air start whose
+    error is setpoint minus the logged estimate); False = a real log."""
+    g = grid(path, air_start)
     air = airborne(g)
     return [summarise(segments(g, air, mode, rule), mode, rule, g['source']) for mode, rule in RULES]
 
