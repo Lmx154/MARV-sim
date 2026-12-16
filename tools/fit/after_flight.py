@@ -250,9 +250,10 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--work', default=None)
     ap.add_argument('--card', default=os.path.join(ROOT, 'marv-card', 'marv.toml'))
-    ap.add_argument('--plant-card', default=None, help='passed to marv-run --plant-card when given (the plant of the simulated flights)')
+    ap.add_argument('--plant-card', default=os.path.join(ROOT, 'marv-card', 'plant-provisional.toml'),
+                    help='the plant card of the simulated flights, their truth and hover throttle (marv-run and blind_truth --plant-card); "none" = the plant of marv-card/marv.toml')
     ap.add_argument('--params', default=NOTES + 'flight-20261216/params-board-20261216.txt')
-    ap.add_argument('--jobs', type=int, default=10)
+    ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--motor-curve-dir', default=HERE)
     ap.add_argument('--debug', action='store_true')
     ap.add_argument('--sections', default='1,2,3,4')
@@ -272,7 +273,7 @@ def main():
         print(f'refused: --work {work} lies inside a git repository')
         return 2
     os.makedirs(work, exist_ok=True)
-    ctx = dict(p5c_control=a.p5c_control, card=a.card, plant_card=a.plant_card, params=a.params, jobs=min(a.jobs, 10), work=work, debug=a.debug, json={}, csv={},
+    ctx = dict(p5c_control=a.p5c_control, plant_card_arg=a.plant_card, card=a.card, plant_card=None if a.plant_card == 'none' else a.plant_card, params=a.params, jobs=min(a.jobs, 8), work=work, debug=a.debug, json={}, csv={},
                motor_curve=load_motor_curve(a.motor_curve_dir), seconds={})
     names = {'1': ('P5-C VERDICT', sec_p5c), '2': ('HOLD ERROR', sec_hold), '3': ('GPS TIME ACCURACY', sec_gps), '4': ('MOTOR CURVE', sec_motor)}
     body, concl, status = {}, {}, {}

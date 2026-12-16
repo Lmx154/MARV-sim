@@ -150,11 +150,20 @@ def parse_point(text):
     return float(kf), float(jn), (None if lag == '-' else float(lag))
 
 
-def true_values(plant, card, convention='step'):
+def plant_mass(card, plant_card=None):
+    """The card's mass, or the plant card's when one is given (the plant card is laid over mass and motor curve only)."""
+    if plant_card:
+        over = tomllib.loads(Path(plant_card).read_text())
+        if 'mass' in over and 'mass' in over['mass']:
+            return over['mass']['mass']['v']
+    return card['mass']['mass']['v']
+
+
+def true_values(plant, card, convention='step', plant_card=None):
     """PN-1b: b = (kF_true/kF_card) (J^-1)_ii (yaw also x K_M ratio, 1 here), tau = mean(up, down), g = (kF_true/kF_card)/m_true."""
     tick, esc, imu = timing()
     kf, jscale, lag = parse_point(plant['point'])
-    mass = card['mass']['mass']['v']
+    mass = plant_mass(card, plant_card)
     inertia = card['mass']['inertia']['v']
     items = payload_items() if plant['payload'] else []
     m, j = compose(mass, inertia, items)
@@ -225,13 +234,15 @@ def asked_levels(card, base, axis, wave, scale):
     return lo + (w_new - w0) / (wmax - w0) * (hi - lo) - np.asarray(base)
 
 
-def response_of(example, scen, point, base, step, volts, volts_after=None):
+def response_of(example, scen, point, base, step, volts, volts_after=None, plant_card=None):
     """The plant's motor model (blind_truth response): r_up and r_dn per motor, PN-5."""
     cmd = [str(example), 'response', '--scenario', str(scen), '--base', ','.join(f'{x:.6f}' for x in base),
            '--step', ','.join(f'{x:.6f}' for x in step),
            '--volts', f'{volts:.6f}' + ('' if volts_after is None else f',{volts_after:.6f}')]
     if point:
         cmd += ['--point', point]
+    if plant_card:
+        cmd += ['--plant-card', str(plant_card)]
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     rows = re.findall(r'^r (\d) (\S+) (\S+)$', r.stdout, re.M)
     chk = re.search(r'formula_vs_plant_max_rel_diff (\S+)', r.stdout)
@@ -240,7 +251,7 @@ def response_of(example, scen, point, base, step, volts, volts_after=None):
     return np.array([float(x[1]) for x in rows]), np.array([float(x[2]) for x in rows]), float(chk.group(1))
 
 
-def run_truths(raw, runs, card, plant, example, scen, scale):
+def run_truths(raw, runs, card, plant, example, scen, scale, plant_card=None):
     """PN-5 per run: base levels (median of the last 0.2 s before the excitation, per motor), pack voltage over the same window,
     r_up and r_dn of the four motors, from the simulator's ROT and BAT records and the plant's motor model."""
     d = dflog.arrays(str(raw))
@@ -253,7 +264,7 @@ def run_truths(raw, runs, card, plant, example, scen, scale):
         sb = (bat['TimeUS'] * 1e-6 >= start - BASE_WINDOW_S) & (bat['TimeUS'] * 1e-6 < start)
         volts = float(np.mean(bat['Volt'][sb])) if sb.any() else float(bat['Volt'][bat['TimeUS'] * 1e-6 < start][-1])
         step = asked_levels(card, base, r['axis'], r['wave'], scale)
-        up, dn, chk = response_of(example, scen, plant['point'], base, step, volts)
+        up, dn, chk = response_of(example, scen, plant['point'], base, step, volts, plant_card=plant_card)
         out.append(dict(axis=r['axis'], base=base, volts=volts, step=step, r_up=float(up.mean()), r_dn=float(dn.mean()), formula_check=chk,
                         n_base=int(sel.sum())))
     return out
@@ -308,12 +319,14 @@ def tool(path_text, what):
     return p
 
 
-def hover_probe(example, scen, point, window, level=None):
+def hover_probe(example, scen, point, window, level=None, plant_card=None):
     cmd = [str(example), 'hover', '--scenario', str(scen), '--from-s', str(window[0]), '--to-s', str(window[1])]
     if point:
         cmd += ['--point', point]
     if level is not None:
         cmd += ['--level', str(level)]
+    if plant_card:
+        cmd += ['--plant-card', str(plant_card)]
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     m = re.search(r'hover level (\d+) ratio_from (\S+) ratio_mid (\S+) ratio_to (\S+) pack_v_mid (\S+) speed_ratio_mid (\S+)', r.stdout)
     if not m:
@@ -337,8 +350,9 @@ class Hover:
 
     shared = {}
 
-    def __init__(self, card, example, work):
-        self.card, self.example, self.work, self.cache = card, example, Path(work), Hover.shared
+    def __init__(self, card, example, work, plant_card=None):
+        self.card, self.example, self.work, self.cache = card, example, Path(work), (Hover.shared if not plant_card else {})
+        self.plant_card = plant_card
         self.w_ref = weight_ref_n(card)
 
     def probe_scenario(self, plant, flight_path):
@@ -357,15 +371,15 @@ class Hover:
         if h_nom is None:
             h_nom = hover_probe(self.example, self.probe_scenario(nom, flight_path), None, window)
             self.cache[('probe', 'nominal', str(flight_path))] = h_nom
-        t = true_values(plant, self.card)
-        h = hover_probe(self.example, self.probe_scenario(plant, flight_path), plant['point'], window)
+        t = true_values(plant, self.card, plant_card=self.plant_card)
+        h = hover_probe(self.example, self.probe_scenario(plant, flight_path), plant['point'], window, plant_card=self.plant_card)
         m_ratio = t['mass'] / self.card['mass']['mass']['v']
         f = (m_ratio / (t['kf'] * h['c'] ** 2)) / (1.0 / h_nom['c'] ** 2)
         scn = tomllib.loads(Path(flight_path).read_text())['rc']['script']
         thr0 = max(r['throttle'] for r in scn)
         thr = thr0 * f
         level = level_of_throttle(thr, self.card, self.w_ref)
-        check = hover_probe(self.example, self.probe_scenario(plant, flight_path), plant['point'], window, level)
+        check = hover_probe(self.example, self.probe_scenario(plant, flight_path), plant['point'], window, level, plant_card=self.plant_card)
         res = dict(factor=f, throttle=thr, c=h['c'], v_mid=h['v_mid'], level_balanced=h['level'], level_used=level,
                    check=check, thr0=thr0, window=window, m_ratio=m_ratio)
         self.cache[key] = res

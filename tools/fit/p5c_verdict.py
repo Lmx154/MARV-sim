@@ -40,6 +40,7 @@ STRIDE = 40                # candidate window starts every 40 steps (50 ms)
 SEEDS = list(range(801, 811))
 ROUNDS = 8
 K_MIN = 8
+S_MIN = 5
 Z90 = 1.6449
 JUDGED = ['b.roll', 'b.pitch', 'b.yaw', 'tau_plus_Td.roll', 'tau_plus_Td.pitch', 'tau_plus_Td.yaw', 'g']
 RECORDS = {'IMU', 'DMD', 'MOT', 'BAT', 'RCS', 'FMT'}
@@ -64,6 +65,7 @@ def real_windows(path, name, wave):
             raise ValueError(f'{name}: no {need} record')
     runs, good, k = sc.clean_runs(d, sc.MODE_ANGLE)
     q, L = window_steps(wave)
+    s_off = q + int(round((MARGIN_S + PRE_S) / STEP_S))     # the run starts here, inside the window (PN-8 amendment 1, point 1)
     t = d['DMD']['TimeUS'].astype(np.int64)
     rc = d['RCS']
     j = np.clip(np.searchsorted(rc['TimeUS'], t, side='right') - 1, 0, len(rc) - 1)
@@ -73,19 +75,32 @@ def real_windows(path, name, wave):
     for a, b in runs:
         i = a
         while i + L <= b:
-            s = i + q
+            s = i + s_off
             x = stk[i:i + L]
-            ok = np.all(np.abs(x[:q, :2]) <= STICK_BAND) and np.all(np.abs(x[q:] - stk[s]) <= STICK_BAND)
+            ok = np.all(np.abs(x[:s_off, :2]) <= STICK_BAND - 1e-6) and np.all(np.abs(x[s_off:] - stk[s]) <= STICK_BAND - 1e-6)
             if ok:
                 rows = i0[k[i:i + L]]
-                out.append(dict(log=name, t0_s=float(t[i]) * 1e-6,
+                out.append(dict(log=name, t0_s=float(t[i]) * 1e-6, i0=i, span=(a, b),
                                 gyr=np.stack([rows['GyrX'], rows['GyrY'], rows['GyrZ']], 1).astype(float),
                                 acc=np.stack([rows['AccX'], rows['AccY'], rows['AccZ']], 1).astype(float),
                                 u=np.stack([d['DMD'][c][i:i + L] for c in ('Thr', 'TX', 'TY', 'TZ')], 1).astype(float)))
                 i += L
             else:
                 i += STRIDE
+    mark_stretches(out)
     return out
+
+
+def mark_stretches(wins):
+    """Windows of one clean span with at most Q_S (1 s) between the end of one and the start of the next belong to one hands-off stretch
+    (they share their quiet time); `stretch` is a running number per log, `order` the position in time."""
+    k, last = -1, None
+    _, L = window_steps('doublet')
+    for n, w in enumerate(sorted(wins, key=lambda x: x['i0'])):
+        L_w = len(w['gyr'])
+        if last is None or w['span'] != last['span'] or (w['i0'] - (last['i0'] + len(last['gyr']))) * STEP_S > Q_S:
+            k += 1
+        w['stretch'], w['order'], last = (w['log'], k), n, w
 
 
 # ---- the simulated flights ----------------------------------------------------------------------------------------------------------
@@ -135,9 +150,10 @@ class Flights:
         self.bin = ib.tool('target/release/marv-run', 'marv-run')
         self.example = ib.tool('target/release/examples/blind_truth', 'the open-loop truth tool')
         self.params = params_file(ctx['params'], self.work / 'board.params')
-        self.hover = ib.Hover(self.card, self.example, self.work)
+        self.plant_card = ctx.get('plant_card')
+        self.hover = ib.Hover(self.card, self.example, self.work, self.plant_card)
         self.plants = [p for p in ib.PLANTS if p.get('gated', True)]
-        self.truth = {p['name']: ib.true_values(p, self.card, 'step') for p in ib.PLANTS}
+        self.truth = {p['name']: ib.true_values(p, self.card, 'step', self.plant_card) for p in ib.PLANTS}
         self.tag = json.dumps(dict(params=sc_sha(self.params), plant_card=ctx.get('plant_card') and sc_sha(ctx['plant_card']), rounds=ROUNDS,
                                    bin=int(os.path.getmtime(self.bin))))
         self.scen = {}
@@ -166,7 +182,7 @@ class Flights:
                 pass
         h = self.hover.factor(plant, self.base[wave])
         scen = self.work / 'scen' / f'{wave}-{plant["name"]}.toml'
-        scen.write_text(ib.scenario_text(self.scen[wave], plant, h['factor'] if plant['name'] != 'nominal' else 1.0))
+        scen.write_text(ib.scenario_text(self.scen[wave], plant, h['factor'] if (plant['name'] != 'nominal' or self.plant_card) else 1.0))
         raw = self.work / 'raw' / f'{wave}-{plant["name"]}-{seed}.BIN'
         cmd = [str(self.bin), '--card', str(ROOT / 'marv-card/marv.toml'), '--env', str(ROOT / 'env/default.toml'), '--seed', str(seed), '--scenario', str(scen),
                '--out', str(raw), '--estimator', 'eskf3', '--controller', 'pid', '--preroll', '2.0', '--params', str(self.params)]
@@ -195,7 +211,7 @@ class Flights:
             for rr in runs:
                 rr['vals'] = np.asarray(exc['Val'][rr['rows']], float)
                 rr['rows'] = None
-            truths = ib.run_truths(raw, info['runs'], self.card, plant, self.example, scen, 1.0)
+            truths = ib.run_truths(raw, info['runs'], self.card, plant, self.example, scen, 1.0, self.plant_card)
             if len(truths) != len(runs):
                 meta['flags'].append(f'{len(runs)} EXC runs, {len(truths)} timed runs')
             out.write_bytes(pickle.dumps(dict(tag=self.tag, meta=meta, t=sig['t'], y=sig['y'], u=sig['u'], dt=dt, runs=runs, truths=truths), protocol=4))
@@ -216,30 +232,39 @@ AXIS = ['roll', 'pitch', 'yaw', 'thrust']
 
 def add_windows(z, used, wins, scale):
     """The flight's signal arrays (identify.signals layout: y = gyro difference x3 and AccZ, u = TX TY TZ Thr) with, around every used
-    run, a real hands-off window added (mean removed, as signal_check.inject): weight 1 over the identifier's window plus its margins,
-    a raised-cosine fade over the 1 s of quiet before it and over the margin after it. `wins[j]` is the window of run j."""
+    run, a real hands-off window added (mean removed, weights as signal_check.inject). `wins[j]` is the window of run j."""
     y, u = z['y'].copy(), z['u'].copy()
     dt = z['dt']
     n = len(y)
     add_g, add_a, add_u = np.zeros((n, 3)), np.zeros(n), np.zeros((n, 4))
     pre, post = int(round(PRE_S / dt)), int(round(POST_S / dt))
     m, q = int(round(MARGIN_S / dt)), int(round(Q_S / dt))
-    for j in used:
+    full = {j: (z['runs'][j]['k0'] - pre - m, z['runs'][j]['k1'] + post + m) for j in used}
+    order = sorted(used, key=lambda j: full[j][0])
+    for pos, j in enumerate(order):
         r, w = z['runs'][j], wins[j]
-        fs, fe = r['k0'] - pre - m, r['k1'] + post + m
+        fs, fe = full[j]
         lo = fs - q
-        length = fe - lo + 1
-        if lo < 0 or fe >= n or length > len(w['gyr']):
+        # signal_check.inject's weights: 1 over the identifier's window plus margins, a raised cosine from the previous run's window end
+        # (1.5 s before the first run) up to it, and down to the next one's start (2 s after the last); the real data exist over this
+        # run's hands-off window only, so nothing is added outside it, and never inside another run's identifier window
+        lo_sc = full[order[pos - 1]][1] if pos > 0 else fs - int(round(sc.FADE_IN_S / dt))
+        hi_sc = full[order[pos + 1]][0] if pos + 1 < len(order) else fe + int(round(sc.FADE_OUT_S / dt))
+        if lo <= lo_sc:
+            raise ValueError('injected window reaches into another run\'s window')
+        end = min(lo + len(w['gyr']) - 1, hi_sc - 1)      # a window longer than the run (thrust doublet) also gives its tail, faded out as inject does
+        length = end - lo + 1
+        if lo < 0 or end >= n or length < fe - lo + 1:
             raise ValueError('window does not fit')
-        idx = np.arange(lo, fe + 1)
+        idx = np.arange(lo, end + 1)
         wt = np.ones(length)
-        up, dn = idx < fs, idx > fe - m
-        wt[up] = 0.5 - 0.5 * np.cos(np.pi * (idx[up] - lo) / q)
-        wt[dn] = 0.5 + 0.5 * np.cos(np.pi * (idx[dn] - (fe - m)) / m)
-        g, a, uu = (w['gyr'][:length], w['acc'][:length], w['u'][:length])
-        add_g[lo:fe + 1] += scale * (g - g.mean(0)) * wt[:, None]
-        add_a[lo:fe + 1] += scale * (a[:, 2] - a[:, 2].mean()) * wt
-        add_u[lo:fe + 1] += scale * (uu - uu.mean(0))[:, [1, 2, 3, 0]] * wt[:, None]
+        up, dn = idx < fs, idx > fe
+        wt[up] = 0.5 - 0.5 * np.cos(np.pi * (idx[up] - lo_sc) / (fs - lo_sc))
+        wt[dn] = 0.5 + 0.5 * np.cos(np.pi * (idx[dn] - fe) / (hi_sc - fe))
+        g, a, uu = (w['gyr'][:length], w['acc'][:length], w['u'][:length])   # the mean removed is that of the whole window
+        add_g[lo:end + 1] += scale * (g - w['gyr'].mean(0)) * wt[:, None]
+        add_a[lo:end + 1] += scale * (a[:, 2] - w['acc'][:, 2].mean()) * wt
+        add_u[lo:end + 1] += scale * (uu - w['u'].mean(0))[:, [1, 2, 3, 0]] * wt[:, None]
     y[:, :3] += np.diff(add_g, axis=0, prepend=0) / dt
     y[:, 3] += add_a
     u += add_u
@@ -334,18 +359,21 @@ def evaluate_single(z, t, r, wins, K, s, scale):
     return evaluate(z, t, {r}, wl, scale)
 
 
-def cell_verdict(draws, singles, tol, N):
+def cell_verdict(draws, singles, tol, N, S):
     n = len(draws)
     hits = sum(1 for e in draws if e is not None and abs(e) <= tol)
     need = math.ceil(0.9 * n) if n else 1
     x = np.array([e for e in singles if e is not None])
     Ke = len(x)
     res = dict(hits=hits, n=n, need=need, K=Ke, tol=tol)
-    if n == 0 or Ke < K_MIN:
-        res.update(verdict='UNKNOWN', why=f'only {Ke} single-run errors, {K_MIN} needed')
+    if n != len(SEEDS):
+        res.update(verdict='UNKNOWN', why=f'only {n} of {len(SEEDS)} draws are valid flights')
+        return res
+    if Ke < K_MIN or S < S_MIN:
+        res.update(verdict='UNKNOWN', why=f'{Ke} single-run errors from {S} stretches: {K_MIN} windows from {S_MIN} stretches needed')
         return res
     m, s = float(x.mean()), float(x.std(ddof=1))
-    k = Ke - 1
+    k = S - 1
     s_ub, s_lb = s * math.sqrt(k / chi2.ppf(0.10, k)), s * math.sqrt(k / chi2.ppf(0.90, k))
     reach = lambda sd: abs(m) + Z90 * sd / math.sqrt(N)
     ok_ub, ok_lb = reach(s_ub) <= tol, reach(s_lb) <= tol
@@ -357,9 +385,9 @@ def cell_verdict(draws, singles, tol, N):
     else:
         res['verdict'] = 'UNKNOWN'
         more = None
-        for k2 in range(Ke, 2001):
+        for k2 in range(max(S, 2), 2001):
             if abs(m) + Z90 * s * math.sqrt((k2 - 1) / chi2.ppf(0.10, k2 - 1)) / math.sqrt(N) <= tol:
-                more = k2 - Ke
+                more = k2 - S
                 break
         res['why'] = (f'{hits} of {n} draws inside' if hits < need else 'draws inside') + (
             f', upper bound {reach(s_ub) * 1e3:.3g} vs tol {tol * 1e3:.3g} (x1e-3), about {more} more windows would settle the bound' if more is not None
@@ -398,7 +426,7 @@ def relaxed_windows(path, name, wave):
 
 def zero_windows(wave, k=12):
     q, L = window_steps(wave)
-    return [dict(log='zero', t0_s=0.0, gyr=np.zeros((L, 3)), acc=np.zeros((L, 3)), u=np.zeros((L, 4))) for _ in range(k)]
+    return [dict(log='zero', t0_s=0.0, i0=n * L, span=(0, 0), stretch=('zero', n), order=n, gyr=np.zeros((L, 3)), acc=np.zeros((L, 3)), u=np.zeros((L, 4))) for n in range(k)]
 
 
 def build_sets(path, ctx):
@@ -412,6 +440,8 @@ def build_sets(path, ctx):
                 wins, scale = zero_windows(w), 1.0
             elif control == 'x10':
                 wins = [x for n, p in __import__('after_flight').OLD_LOGS.items() for x in relaxed_windows(p, n, w)][:14]
+                for k, x in enumerate(wins):
+                    x['stretch'] = ('control', k)      # a control tests the scaling, not the stretch rule: every window counts as its own stretch
                 scale = 10.0
             elif control == 'few':
                 wins, scale = [x for n, p in __import__('after_flight').OLD_LOGS.items() for x in relaxed_windows(p, n, w)][:5], 1.0
@@ -449,14 +479,15 @@ def run(path, ctx):
     jobs_n = ctx['jobs']
     F = None
     L = ['1. P5-C VERDICT (PN-8): hands-off windows of the real flight(s) added to simulated flights with the board\'s parameters, 1 / 4 / 8 averaged runs',
-         f'  plant: {"the simulator\'s default plant (marv-card/marv.toml); no --plant-card given" if not ctx.get("plant_card") else "--plant-card " + str(ctx["plant_card"]) + " sha256 " + sc_sha(ctx["plant_card"])}',
+         f'  plant: {"the plant of marv-card/marv.toml (--plant-card none)" if not ctx.get("plant_card") else "--plant-card " + str(ctx["plant_card"]) + " sha256 " + sc_sha(ctx["plant_card"])}',
          f'  gains: the board\'s export {Path(ctx["params"]).name} (converted to NAME,VALUE), 8 plants of PN-5, seeds {SEEDS[0]}..{SEEDS[-1]}, {ROUNDS} runs per axis per flight, '
          'doublet and chirp, Hover throttle per plant as PN-5.',
          '  hands-off rule: excite.rs STICK_BAND_NORM 0.10: roll and pitch within 0.10 of centre for the 1 s of quiet before, then all four sticks within 0.10 of '
          'their value at the start of the run, over the whole window; Angle mode, airborne, no saturation, pack >= 14.4 V, no missing step.']
-    runnable = {(s, w): len(v[0]) >= K_MIN for s, d in sets.items() for w, v in d.items()}
+    n_str = lambda wins: len({x['stretch'] for x in wins})
+    runnable = {(s, w): len(v[0]) >= K_MIN and n_str(v[0]) >= S_MIN for s, d in sets.items() for w, v in d.items()}
     for s, d in sets.items():
-        L.append(f'  windows, set "{s}": ' + ', '.join(f'{w} {len(v[0])}' + ('' if len(v[0]) >= K_MIN else f' (UNKNOWN: {K_MIN - len(v[0])} more needed)') for w, v in d.items()) +
+        L.append(f'  windows, set "{s}": ' + ', '.join(f'{w} {len(v[0])} windows in {n_str(v[0])} stretches' + ('' if runnable[(s, w)] else f' (UNKNOWN: {max(0, K_MIN - len(v[0]))} more windows AND {max(0, S_MIN - n_str(v[0]))} more stretches needed)') for w, v in d.items()) +
                  ('' if not any(len(v[0]) for v in d.values()) else '; per log ' + '; '.join(f'{w}: ' + ' '.join(f'{n}={sum(1 for x in v[0] if x["log"] == n)}' for n in dict.fromkeys(x["log"] for x in v[0])) for w, v in d.items())))
     todo_waves = sorted({w for (s, w), ok in runnable.items() if ok})
     results = {}
@@ -478,7 +509,7 @@ def run(path, ctx):
         with cf.ProcessPoolExecutor(jobs_n, mp_context=mp.get_context('fork')) as ex:
             for job, out in ex.map(job_flight, tasks, chunksize=1):
                 results[job] = out
-    cells, rows_csv, summary = [], [], {}
+    cells, rows_csv, summary, corr = [], [], {}, {}
     plants = [p['name'] for p in F.plants] if F else []
     for sname, d in sets.items():
         for w, (wins, scale) in d.items():
@@ -486,13 +517,14 @@ def run(path, ctx):
             for N in (1, 4, 8):
                 vs = []
                 for pl in plants if runnable[(sname, w)] else []:
-                    singles = {q: [] for q in JUDGED}
-                    for (s, wv, plant, i), out in results.items():
+                    singles = {q: {} for q in JUDGED}
+                    for (s, wv, plant, i), out in sorted(results.items(), key=lambda kv: kv[0][3]):
                         if s == sname and wv == w and plant == pl:
                             for (kind, r), errs in out.items():
                                 if kind == 'n1' and errs:
                                     for q in JUDGED:
-                                        singles[q].append(errs[q])
+                                        if errs[q] is not None:
+                                            singles[q].setdefault(window_of(K, i, r), errs[q])
                     for q in JUDGED:
                         draws = []
                         for i in range(len(SEEDS)):
@@ -502,7 +534,18 @@ def run(path, ctx):
                             e = out.get(('n1', 0) if N == 1 else ('n%d' % N, 0))
                             draws.append(e[q] if e else None)
                         tol = ib.tolerance_of(need, q)
-                        c = cell_verdict(draws, singles[q], tol, N)
+                        sv = singles[q]
+                        S = len({wins[k]['stretch'] for k in sv})
+                        c = cell_verdict(draws, list(sv.values()), tol, N, S)
+                        c['stretches'] = S
+                        if N == 1:
+                            pairs = [(sv[k], sv[k2]) for k in sv for k2 in sv if k2 != k and wins[k]['stretch'] == wins[k2]['stretch'] and wins[k2]['order'] - wins[k]['order'] == 1
+                                     and wins[k2]['log'] == wins[k]['log']]
+                            if len(pairs) >= 3 and len(sv) > 2:
+                                sd = np.std(list(sv.values())) or 1.0
+                                a_, b_ = np.array(pairs).T
+                                if a_.std() > 0 and b_.std() > 0:
+                                    corr.setdefault((sname, w), []).append(float(np.corrcoef(a_, b_)[0, 1]))
                         c.update(set=sname, wave=w, N=N, plant=pl, quantity=q)
                         if q == 'tau_plus_Td.yaw':
                             c['hits_2p7ms'] = sum(1 for e in draws if e is not None and abs(e) <= 0.0027)
@@ -527,9 +570,12 @@ def run(path, ctx):
             L.append(f'    {N} averaged run{"s" if N > 1 else ""}: {final[(sname, N)]}  ({per})')
         for w, (wins, _) in d.items():
             K = len(wins)
-            if K < K_MIN:
-                L.append(f'    {w}: K = {K} windows: UNKNOWN, {K_MIN - K} more needed.')
+            if not runnable[(sname, w)]:
+                L.append(f'    {w}: K = {K} windows in {n_str(wins)} stretches: UNKNOWN, {max(0, K_MIN - K)} more windows AND {max(0, S_MIN - n_str(wins))} more stretches needed '
+                         f'(at least {K_MIN} windows from at least {S_MIN} separate hands-off stretches).')
                 continue
+            cc = corr.get((sname, w))
+            L.append(f'    {w}: correlation of the single-run errors of neighbouring windows in one stretch: ' + (f'median {np.median(cc):+.2f}, range {min(cc):+.2f}..{max(cc):+.2f} over {len(cc)} cells (degrees of freedom = stretches - 1)' if cc else 'not computable (too few neighbouring pairs)'))
             L.append(f'    {w}: K = {K}; draws that share no window with another: N=4 {disjoint_count(K, 4)} of 10, N=8 {disjoint_count(K, 8)} of 10 '
                      f'(N=1: {min(K, 10)} of 10 differ).')
             for N in (1, 4, 8):
