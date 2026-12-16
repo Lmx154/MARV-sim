@@ -195,15 +195,28 @@ def sec_motor(path, ctx):
     d = mc.fit([path])
     L.append('  ' + mc.report(d).replace('\n', '\n  '))
     ctx['json']['motor_curve'] = {k: d[k] for k in ('form', 'params', 'level_range', 'volt_range', 'rows', 'rms_rads', 'per_motor')}
+    hs = getattr(mc, 'hover_slope', None)
+    if hs is not None:
+        try:
+            h = hs(path)
+            card_sl = 1.2064 * (h['volts'] / 15.4) ** 0.826
+            L.append(f'  LOCAL SLOPE near hover (measured directly, lag-corrected, motor_curve.hover_slope): level {h["level"]:.0f}, {h["volts"]:.2f} V, '
+                     f'{h["slope"]:.3f} rad/s per level (spread {h["spread"]:.3f}, lag {h["lag_s"] * 1e3:.0f} ms, {h["rows"]} rows) against the simulator card line at that '
+                     f'voltage {card_sl:.3f} (ratio {h["slope"] / card_sl:.3f}).')
+            parts.append(f'local slope at hover {h["slope"] / card_sl * 100:.0f} % of the card line at {h["volts"]:.2f} V (measured)')
+            ctx['json']['hover_slope'] = dict(h, card_line=card_sl)
+        except Exception as e:
+            if ctx['debug']:
+                raise
+            L.append(f'  local slope (measured) not produced: {e}')
+    else:
+        L.append('  local slope near hover (measured directly): not available (motor_curve.hover_slope is not in this checkout yet).')
     if am:
         lv, vv = am['hover_level'], am['hover_volts']
         sl = float((mc.speed_rads(d, lv + 1, vv) - mc.speed_rads(d, lv - 1, vv)) / 2)
-        lo, hi = d['level_range']['min_max']
-        tag = '' if lo <= lv <= hi else ' (EXTRAPOLATED: the hover level is outside the observed levels)'
-        L.append(f'  Local slope at this log\'s median hover level {lv:.0f} ({vv:.2f} V): refit {sl:.3f} rad/s per level, simulator card line {am["card_slope"]:.3f} '
-                 f'(ratio {sl / am["card_slope"]:.3f}){tag}.')
-        parts.append(f'slope at hover {sl / am["card_slope"] * 100:.0f} % of the card line')
-        ctx['json']['local_slope'] = dict(level=lv, volts=vv, refit=sl, card=am['card_slope'])
+        L.append(f'  The refit curve\'s slope at level {lv:.0f}, {vv:.2f} V is {sl:.3f} rad/s per level; it is set by the curve\'s form and not by this log, '
+                 'so it is not used in the conclusion.')
+        ctx['json']['local_slope_refit'] = dict(level=lv, volts=vv, refit=sl, card=am['card_slope'])
     return L, '; '.join(parts) + f'; refit {d["form"]} on {d["rows"]} rows, rms {d["rms_rads"]:.1f} rad/s'
 
 
@@ -214,7 +227,10 @@ def sec_p5c(path, ctx):
         import p5c_verdict
     except ImportError:
         raise Skip('not built yet')
-    return p5c_verdict.run(path, ctx)
+    try:
+        return p5c_verdict.run(path, ctx)
+    except SystemExit as e:
+        raise Skip(f'section 1 stopped: {e}')
 
 
 # ---- driver -------------------------------------------------------------------------------------------------------------------------
@@ -240,6 +256,7 @@ def main():
     ap.add_argument('--motor-curve-dir', default=HERE)
     ap.add_argument('--debug', action='store_true')
     ap.add_argument('--sections', default='1,2,3,4')
+    ap.add_argument('--p5c-control', choices=['zero', 'x10', 'few'], default=None, help='validation of section 1: windows of zero disturbance, x10, or fewer than 8')
     a = ap.parse_args()
     t_start = time.time()
     out = os.path.abspath(a.out)
@@ -255,7 +272,7 @@ def main():
         print(f'refused: --work {work} lies inside a git repository')
         return 2
     os.makedirs(work, exist_ok=True)
-    ctx = dict(card=a.card, plant_card=a.plant_card, params=a.params, jobs=min(a.jobs, 10), work=work, debug=a.debug, json={}, csv={},
+    ctx = dict(p5c_control=a.p5c_control, card=a.card, plant_card=a.plant_card, params=a.params, jobs=min(a.jobs, 10), work=work, debug=a.debug, json={}, csv={},
                motor_curve=load_motor_curve(a.motor_curve_dir), seconds={})
     names = {'1': ('P5-C VERDICT', sec_p5c), '2': ('HOLD ERROR', sec_hold), '3': ('GPS TIME ACCURACY', sec_gps), '4': ('MOTOR CURVE', sec_motor)}
     body, concl, status = {}, {}, {}
