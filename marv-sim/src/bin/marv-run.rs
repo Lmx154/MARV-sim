@@ -100,10 +100,15 @@ the top-end curve); an unknown key stops the run; the log header and the summary
 --disturb <file>: disturbances for the plant and the baro, each section optional and off when absent, every value a record
 { v, unit, tag, src }: [disturb] name, schema 1; [gust] sd_ne (m/s), time_constant_ne (s), mean_ned (m/s): a first-order
 Gauss-Markov wind per horizontal axis plus a mean, added to the scenario's wind (the rotor drag acts on ground velocity minus
-wind); [vertical] sd (m/s^2), time_constant (s): a Gauss-Markov acceleration along NED down, applied as mass x it;
-[baro_air] coefficient (m/(m/s)), mean_window (s): baro height error = coefficient x (horizontal air speed minus its mean over
-the window), airborne only. --baro-replay <csv>: t_us,error_m rows added to the baro height at each baro sample (the last row
-at or before it). --dump-csv <prefix>: <prefix>.baro.csv, .gnss.csv and .baroterm.csv of the samples the flight code gets.
+wind); [vertical] sd (m/s^2), time_constant (s), one value or a list of components: a Gauss-Markov acceleration along NED
+down; [force] mean_ne (m/s^2), sd_n, time_constant_n, sd_e, time_constant_e (lists of components): a horizontal NED
+acceleration, mean plus Gauss-Markov; both applied as plant mass x it; [baro_air] coefficient (m/(m/s)), mean_window (s): baro
+height error = coefficient x (horizontal air speed minus its mean over the window); [baro_force] coefficient (m/(m/s)),
+speed_per_accel ((m/s)/(m/s^2)), mean_window (s): the same with speed_per_accel x |[force] acceleration| in place of the air
+speed; [baro_rest] band_lo, band_hi (Hz), sd (m), lists: an independent baro height error per band (32 random tones each);
+baro terms airborne only. --baro-replay <csv>: t_us,error_m rows added to the baro height at each baro sample (the last row
+at or before it). --dump-csv <prefix>: <prefix>.baro.csv, .gnss.csv and .baroterm.csv (the baro_air and baro_force part) of
+the samples the flight code gets.
 --log-nav: an NKF1 row (instance 0, the flight step's nav state) with every logged step block.
 (--seed is given exactly when the spread file has no seeds axis)
 Either form takes --shadow mahony-baro or --shadow eskf: that estimator runs in the shadow slot and one `shadow` line
@@ -1417,6 +1422,7 @@ struct World {
     mass: f64,
     origin_alt: f64,
     wind_now: [f64; 3],
+    accel_now: [f64; 3],
     dump: Option<[String; 3]>,
 }
 
@@ -1427,9 +1433,11 @@ fn disturb_baro(world: &mut World, truth: &Truth, baro: Option<&mut fw_core::sam
     }
     let w = world.wind_now;
     let air = (truth.velocity_mps[0] - w[0]).hypot(truth.velocity_mps[1] - w[1]);
-    let e = d.baro_error_m(b.t_us, air, !truth.on_ground);
+    let f = world.accel_now[0].hypot(world.accel_now[1]);
+    let e = d.baro_error_m(air, f, !truth.on_ground);
+    let total = e + d.baro_extra_m(b.t_us, !truth.on_ground);
     let h = world.origin_alt - truth.position_m[2];
-    let dp = world.slow.baro.isa_pa(h + e) - world.slow.baro.isa_pa(h);
+    let dp = world.slow.baro.isa_pa(h + total) - world.slow.baro.isa_pa(h);
     b.reading.pressure_pa += dp as f32;
     if let Some(dump) = world.dump.as_mut() {
         dump[2].push_str(&format!("{},{},{}\n", b.t_us, e, air));
@@ -1732,10 +1740,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 wind[k] += delta[k];
             }
         }
-        let mut down_n = 0.0;
         if let Some(d) = world.disturb.as_mut() {
             wind = d.wind_ned_mps(wind, TICK_US as f64 * 1e-6);
-            down_n = world.mass * d.down_accel_mps2(TICK_US as f64 * 1e-6);
+            world.accel_now = d.accel_ned_mps2(TICK_US as f64 * 1e-6);
         }
         world.wind_now = wind;
         let gain = scenario.thrust_gain.map_or(1.0, |ThrustGain { from_us: a, to_us: b, from_ratio: g0, to_ratio: g1 }| g0 + (g1 - g0) * ((now.clamp(a, b) - a) as f64 / (b - a) as f64));
@@ -1762,9 +1769,9 @@ fn run<E: Estimator, C: Controller, A: Allocator>(
                 wrench.torque_nm[i] += d.torque_nm[i];
             }
         }
-        if down_n != 0.0 {
+        if world.accel_now != [0.0; 3] {
             let rot = marv_sim::math::rot_matrix_norm(world.backend.truth().attitude_quat);
-            let fb = marv_sim::math::mat_t_vec_any(&rot, [0.0, 0.0, down_n]);
+            let fb = marv_sim::math::mat_t_vec_any(&rot, world.accel_now.map(|a| world.mass * a));
             for (f, b) in wrench.force_n.iter_mut().zip(fb) {
                 *f += b;
             }
@@ -2587,7 +2594,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     let disturb = match (DISTURB.get(), BARO_REPLAY.get()) {
         (None, None) => None,
         (c, r) => {
-            let empty = DisturbCard { name: "replay only".into(), gust: None, vertical: None, baro_air: None };
+            let empty = DisturbCard { name: "replay only".into(), gust: None, vertical: None, force: None, baro_air: None, baro_force: None, baro_rest: None };
             let d = Disturb::new(c.map_or(&empty, |c| &c.0), seed, BARO_PERIOD_US as f64 * 1e-6);
             let d = match r {
                 Some(text) => d.with_replay(text)?,
@@ -2600,7 +2607,7 @@ every row's time is scenario time (the flight code's clock was scenario time + {
     let mass = plant_card.mass.mass.v.ok_or("mass.mass is \"ask\"")?;
     let origin_alt = env.origin_altitude.v.ok_or("origin.altitude is \"ask\"")?;
     let dump = DUMP_CSV.get().map(|_| [String::new(), String::new(), String::new()]);
-    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_mps: wind, disturb, mass, origin_alt, wind_now: wind, dump };
+    let mut world = World { plant, backend, imu1, imu2, slow, wind_ned_mps: wind, disturb, mass, origin_alt, wind_now: wind, accel_now: [0.0; 3], dump };
     let mut shadow: Option<Box<dyn Slot>> = match shadow {
         None => None,
         Some(ShadowKind::MahonyBaro) => Some(Box::new(Shadow::new(&tuning))),
